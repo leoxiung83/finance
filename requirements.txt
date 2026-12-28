@@ -1,3 +1,4 @@
+# Streamlit 1.40 supports blank transaction dates in category expanders.
 streamlit==1.40.0
 pandas==2.2.2
 numpy==1.26.4
