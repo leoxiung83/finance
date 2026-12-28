@@ -53,16 +53,6 @@ SETTINGS_FILE = 'finance_settings.json'
 FONT_FILE = 'kaiu.ttf' 
 FONT_NAME = 'Kaiu'
 
-# --- 判斷執行模式 ---
-def check_mode():
-    if not HAS_GOOGLE_LIB: return "local"
-    try:
-        if "gcp_service_account" in st.secrets: return "cloud"
-    except: pass
-    return "local"
-
-MODE = check_mode()
-
 # --- 台灣例假日 (完整涵蓋 2025 ~ 2027) ---
 HOLIDAYS = {
     # 2025
@@ -97,109 +87,6 @@ def get_income_keys(cat_config_list):
     if '入帳金額' not in keys:
         keys.append('入帳金額')
     return keys
-
-# ==========================================
-# 1. 資料存取層 (Backend) - 100% 向下相容原資料結構
-# ==========================================
-
-@st.cache_resource
-def get_gsheet_client():
-    if not HAS_GOOGLE_LIB: return None
-    try:
-        creds_dict = dict(st.secrets["gcp_service_account"])
-        # 優先支援新版 gspread 內建認證，並向下相容 oauth2client
-        if hasattr(gspread, 'service_account_from_dict'):
-            return gspread.service_account_from_dict(creds_dict)
-        elif HAS_OAUTH2_LIB:
-            scope = ['https://spreadsheets.google.com/feeds', 'https://www.googleapis.com/auth/drive']
-            creds = ServiceAccountCredentials.from_json_keyfile_dict(creds_dict, scope)
-            return gspread.authorize(creds)
-    except Exception:
-        return None
-    return None
-
-@st.cache_data(ttl=60)
-def load_data():
-    cols = ['日期', '專案', '類別', '項目內容', '單位', '數量', '單價', '總價', '購買地點', '經手人', '憑證類型', '發票號碼', '備註', '月份', 'Year', '_row_id']
-    
-    df = None
-    if MODE == "cloud":
-        try:
-            client = get_gsheet_client()
-            if client:
-                sheet = client.open("FinanceData").sheet1
-                data = sheet.get_all_records()
-                df = pd.DataFrame(data) if data else pd.DataFrame(columns=cols)
-        except Exception:
-            df = None
-            
-    if df is None:
-        # Local Mode
-        if os.path.exists(DATA_FILE):
-            try:
-                df = pd.read_csv(DATA_FILE)
-            except Exception:
-                df = pd.DataFrame(columns=cols)
-        else:
-            df = pd.DataFrame(columns=cols)
-            df.drop(columns=['月份', 'Year', '_row_id'], errors='ignore').to_csv(DATA_FILE, index=False, encoding='utf-8-sig')
-
-    for c in ['日期', '專案', '類別', '項目內容', '單位', '數量', '單價', '總價', '購買地點', '經手人', '憑證類型', '發票號碼', '備註']:
-        if c not in df.columns:
-            df[c] = ""
-
-    text_cols = ['發票號碼', '備註', '購買地點', '經手人', '項目內容', '專案', '類別', '單位', '憑證類型']
-    for col in text_cols:
-        if col in df.columns:
-            df[col] = df[col].fillna("").astype(str)
-            
-    for num_col in ['數量', '單價', '總價']:
-        if num_col in df.columns:
-            df[num_col] = pd.to_numeric(df[num_col], errors='coerce').fillna(0)
-
-    if '日期' in df.columns and not df.empty:
-        parsed_dates = pd.to_datetime(df['日期'], errors='coerce')
-        # 若有無法解析的日期，填入今日避免崩潰
-        parsed_dates = parsed_dates.fillna(pd.Timestamp(datetime.now().date()))
-        df['日期'] = parsed_dates.dt.date
-        df['月份'] = parsed_dates.dt.strftime("%Y-%m")
-        df['Year'] = parsed_dates.dt.year
-    else:
-        df['月份'] = pd.Series(dtype='str')
-        df['Year'] = pd.Series(dtype='int64')
-
-    df = df.reset_index(drop=True)
-    df['_row_id'] = df.index
-    return df
-
-def save_dataframe(df):
-    try:
-        cols_order = ['日期', '專案', '類別', '項目內容', '單位', '數量', '單價', '總價', '購買地點', '經手人', '憑證類型', '發票號碼', '備註']
-        cols_to_drop = ['月份', 'Year', 'temp_month', '刪除', '星期/節日', '_row_id']
-        df_save = df.drop(columns=[c for c in cols_to_drop if c in df.columns]).copy()
-        
-        for c in cols_order:
-            if c not in df_save.columns:
-                df_save[c] = ""
-        df_save = df_save[cols_order]
-        
-        if MODE == "cloud":
-            client = get_gsheet_client()
-            if client:
-                sheet = client.open("FinanceData").sheet1
-                df_save['日期'] = df_save['日期'].astype(str)
-                df_save = df_save.fillna("")
-                sheet.clear()
-                sheet.update([df_save.columns.values.tolist()] + df_save.values.tolist())
-                load_data.clear()
-                return True
-        else:
-            df_save.to_csv(DATA_FILE, index=False, encoding='utf-8-sig')
-            load_data.clear()
-            return True
-    except Exception as e:
-        st.error(f"儲存失敗: {e}")
-        return False
 
 def normalize_settings(settings):
     """確保設定檔結構完整，並將舊版格式無損升級為新版結構（不遺失任何既有設定）"""
@@ -252,89 +139,134 @@ def normalize_settings(settings):
             settings["item_details"][p] = {}
 
     return settings
-
-@st.cache_data(ttl=300)
-def _fetch_settings_raw():
-    default = {
-        "projects": ["預設專案"],
-        "items": {"預設專案": {c["key"]: [] for c in DEFAULT_CAT_CONFIG}},
-        "locations": {"預設專案": {c["key"]: [] for c in DEFAULT_CAT_CONFIG}},
-        "cat_config": {"預設專案": copy.deepcopy(DEFAULT_CAT_CONFIG)},
-        "item_details": {"預設專案": {}}
-    }
-    settings = default
-    if MODE == "cloud":
-        try:
-            client = get_gsheet_client()
-            if client:
-                ws = client.open("FinanceData").worksheet("Settings")
-                json_str = ws.acell('A1').value
-                if json_str:
-                    settings = json.loads(json_str)
-        except Exception:
-            pass
-    else:
-        if os.path.exists(SETTINGS_FILE):
+import ledger as L
+from pathlib import Path
+ss=st.session_state
+home=Path(os.environ['FINANCE_HOME']) if os.getenv('FINANCE_HOME') else None
+def queue():
+    return sorted((home/'pending').glob('*.json')) if home else []
+def book():
+    if 'connection' not in ss:
+        ss.connection=L.open_book(dict(st.secrets['gcp_service_account']))
+    return ss.connection
+def refresh():
+    try:
+        snap=L.fetch(book())[0]
+    except Exception as e:
+        ss.pop('connection',None)
+        ss.online=False
+        if 'snap' not in ss and home:
             try:
-                with open(SETTINGS_FILE, 'r', encoding='utf-8') as f:
-                    settings = json.load(f)
-            except Exception:
-                pass
-    return normalize_settings(settings)
+                cached=L.validate(L.read(home/'latest.json'))
+                if cached['book']==os.environ.get('FINANCE_ID'): ss.snap=cached
+            except Exception: pass
+        if 'snap' not in ss:
+            st.error('無法驗證雲端帳本，暫停操作。請檢查連線及帳本版本。')
+            if st.button('重新連線'): st.rerun()
+            st.stop()
+        return
+    ss.snap=snap
+    ss.online=True
+    ss.sync_time=L.now()
+    ss.pop('history',None)
+    if home:
+        try:
+            L.snapshot(home,snap)
+            ss.local_count=len(snap['rows'])
+        except Exception: ss.local_count=None
 
-def load_settings():
-    # 回傳深拷貝，避免修改時污染快取記憶體
-    return copy.deepcopy(_fetch_settings_raw())
+if 'snap' not in ss: refresh()
+if 'write_failed' in ss: st.warning(ss.pop('write_failed'))
+if 'source' not in ss: ss.source=('本機' if home else '網頁')+'-'+L.uid()[:6]
+if 'notice' in ss: st.success(ss.pop('notice'))
+snap=ss.snap
+rev=snap['rev']
+all_rows={r[13]:r for r in snap['rows']}
+active=[r for r in snap['rows'] if not r[14]]
+def save(changes,op,config=None):
+    if not ss.online:
+        st.error('離線時無法修改雲端資料。')
+        st.stop()
+    try:
+        new=L.commit(book(),snap,changes,config,op,ss.source)
+    except L.Conflict:
+        ss.write_failed='資料已改變，請先核對最新內容，勿重複送出。'
+        refresh()
+        st.rerun()
+    except Exception:
+        ss.online=False
+        ss.pop('connection',None)
+        ss.write_failed='無法確認儲存結果。請先重新連線並核對紀錄，勿重複送出。'
+        st.rerun()
+    ss.snap=new
+    ss.sync_time=L.now()
+    ss.pop('history',None)
+    if home:
+        try:
+            L.snapshot(home,new)
+            ss.local_count=len(new['rows'])
+        except Exception: ss.local_count=None
+    ss.notice=op+'完成，已核對雲端資料。'
+def load_settings(): return normalize_settings(copy.deepcopy(snap['settings']))
+def load_data():
+    df=pd.DataFrame(active,columns=L.HEADER).rename(columns={'帳目ID':'_row_id'}).drop(columns='回收時間')
 
+
+
+    text_cols = ['發票號碼', '備註', '購買地點', '經手人', '項目內容', '專案', '類別', '單位', '憑證類型']
+    for col in text_cols:
+        if col in df.columns:
+            df[col] = df[col].fillna("").astype(str)
+            
+    for num_col in ['數量', '單價', '總價']:
+        if num_col in df.columns:
+            df[num_col] = pd.to_numeric(df[num_col], errors='coerce').fillna(0)
+
+    if '日期' in df.columns and not df.empty:
+        parsed_dates = pd.to_datetime(df['日期'], errors='coerce')
+        # 若有無法解析的日期，填入今日避免崩潰
+        parsed_dates = parsed_dates.fillna(pd.Timestamp(datetime.now(L.TZ).date()))
+        df['日期'] = parsed_dates.dt.date
+        df['月份'] = parsed_dates.dt.strftime("%Y-%m")
+        df['Year'] = parsed_dates.dt.year
+    else:
+        df['月份'] = pd.Series(dtype='str')
+        df['Year'] = pd.Series(dtype='int64')
+
+    return df
 def save_settings(data):
-    data = normalize_settings(data)
-    if MODE == "cloud":
-        try:
-            client = get_gsheet_client()
-            if client:
-                ws = client.open("FinanceData").worksheet("Settings")
-                ws.update('A1', [[json.dumps(data, ensure_ascii=False)]])
-                _fetch_settings_raw.clear()
-        except Exception as e:
-            st.error(f"雲端設定儲存失敗: {e}")
-    else:
-        try:
-            with open(SETTINGS_FILE, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=4)
-            _fetch_settings_raw.clear()
-        except Exception as e:
-            st.error(f"本機設定儲存失敗: {e}")
+    updated={}
+    for r in snap['rows']:
+        if r[14] and (r[1] not in data['projects'] or r[2] not in [c['key'] for c in data['cat_config'].get(r[1],[])]):
+            st.error('請先復原回收筒的相關紀錄，再調整分類或專案。')
+            st.stop()
+    for r in active:
+        if r[1] not in data['projects']:
+            if 'rename_proj' in globals() and rename_proj in data['projects'] and sub_ren_proj:
+                v=r.copy()
+                v[1]=rename_proj
+            else:
+                st.error('專案仍有帳目，已阻止刪除。')
+                st.stop()
+        else:
+            v=r.copy()
+            if not df.empty:
+                match=df.loc[df['_row_id']==r[13]]
+                if not match.empty:
+                    for col in [3,8]: v[col]=str(match.iloc[0][L.FIELDS[col]])
+        if v[2] not in [c['key'] for c in data['cat_config'][v[1]]]:
+            st.error('分類仍有帳目，已阻止刪除。')
+            st.stop()
+        if v!=r: updated[v[13]]=v
+    save(updated,'設定',normalize_settings(data))
 
-def append_record(record_dict):
-    if MODE == "cloud":
-        try:
-            client = get_gsheet_client()
-            if client:
-                sheet = client.open("FinanceData").sheet1
-                row = [
-                    str(record_dict['日期']), record_dict['專案'], record_dict['類別'], record_dict['項目內容'],
-                    record_dict['單位'], record_dict['數量'], record_dict['單價'], record_dict['總價'],
-                    record_dict['購買地點'], record_dict['經手人'], record_dict['憑證類型'],
-                    str(record_dict['發票號碼']), record_dict['備註']
-                ]
-                sheet.append_row(row)
-                load_data.clear() 
-                return True
-        except Exception as e:
-            st.error(f"雲端寫入錯誤: {e}")
-            return False
-    else:
-        current_df = load_data()
-        new_df = pd.DataFrame([record_dict])
-        updated_df = pd.concat([current_df, new_df], ignore_index=True)
-        return save_dataframe(updated_df)
 
 def create_zip_backup(target_project=None):
     df_latest = load_data()
     settings_latest = load_settings()
     
     cols_to_drop = ['月份', 'Year', '_row_id']
-    df_clean = df_latest.drop(columns=[c for c in cols_to_drop if c in df_latest.columns]).copy()
+    df_clean = df_latest[L.FIELDS+['_row_id']].rename(columns={'_row_id':'帳目ID'}).copy()
     
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as zip_file:
@@ -599,7 +531,7 @@ df = load_data()
 st.title("🏗️ 勁翔營造 工地計帳系統")
 
 if 'last_check_date' not in st.session_state:
-    st.session_state.last_check_date = datetime.now().date()
+    st.session_state.last_check_date = datetime.now(L.TZ).date()
 
 with st.sidebar:
     st.header("📅 專案選擇")
@@ -618,120 +550,82 @@ with st.sidebar:
     day_str, is_red = get_date_info(global_date)
     if is_red: st.markdown(f"<h3 style='color: #FF4B4B;'>{global_date} {day_str}</h3>", unsafe_allow_html=True)
     else: st.markdown(f"### {global_date} {day_str}")
-    
-    st.divider()
-    if MODE == "local":
-        if not HAS_GOOGLE_LIB:
-            st.caption("⚠️ 單機模式 (缺少 gspread 套件)")
-        elif "gcp_service_account" not in st.secrets:
-            st.caption("⚠️ 單機模式 (未偵測到金鑰)")
-        else:
-            st.caption("💻 單機模式 (連線失敗)")
-    else:
-        st.caption("✅ 雲端連線正常")
-        
-    st.write("")
-    st.write("")
-    if st.button("🔄 資料更新", use_container_width=True, help="若雲端有更新，請點此同步"):
-        load_data.clear()
-        _fetch_settings_raw.clear()
+    if ss.online:
+        st.success(f"雲端已讀取 · {len(active)} 筆")
+        st.caption("最後核對 "+ss.sync_time[:19].replace('T',' ')+" 台灣時間")
+    else: st.error("離線快照 · 禁止修改、刪除及覆蓋雲端")
+    if home:
+        st.caption(f"本機快照 {ss.get('local_count') or '待核對'} 筆 ｜ 待同步 {len(queue())} 筆")
+    if st.button("🔄 立即同步",use_container_width=True):
+        refresh()
         st.rerun()
+    st.download_button('💾 立即備份 ZIP',create_zip_backup(),file_name=f"Finance_{L.now()[:10]}.zip",mime="application/zip",use_container_width=True)
+    st.caption('工地記帳 2.0 ｜ 同步前請先儲存編輯')
+tab_entry,tab_data,tab_dash,tab_settings,protect,audit=st.tabs(["📝 支出填寫","📋 明細管理","📊 收支儀表板","⚙️ 設定與管理","🛡️ 資料保護","📜 操作紀錄"])
 
-tab_entry, tab_data, tab_dash, tab_settings = st.tabs(["📝 支出填寫", "📋 明細管理", "📊 收支儀表板", "⚙️ 設定與管理"])
 
 # 取得目前專案的獨立設定與收入類別清單
 current_cat_config = settings["cat_config"].get(global_project, copy.deepcopy(DEFAULT_CAT_CONFIG))
 income_keys = get_income_keys(current_cat_config)
 proj_item_details = settings.get("item_details", {}).get(global_project, {})
 
-# --- Tab 1: 支出填寫 (優化版：串聯預設單價/單位、送出後自動清空防呆) ---
 with tab_entry:
-    st.info(f"📍 當前專案：{global_project} | 日期：{global_date} {day_str}")
-    
-    for conf in current_cat_config:
-        icon = "💰" if conf["type"] == "income" else "💸"
-        
-        with st.expander(f"{icon} {conf['display']}", expanded=False):
-            # 啟用 clear_on_submit=True 防止重複點擊送出相同資料
-            with st.form(key=f"form_entry_{conf['key']}", clear_on_submit=True):
-                col1, col2 = st.columns(2)
-                
-                items_list = settings["items"].get(global_project, {}).get(conf["key"], [])
-                
-                # 建立帶有預設單價/單位提示的顯示映射
-                def format_item_option(item_name):
-                    if item_name == "(請選擇)":
-                        return item_name
-                    det = proj_item_details.get(item_name, {})
-                    p = det.get("price", 0)
-                    u = det.get("unit", "式")
-                    if p and p > 0:
-                        return f"{item_name} (預設: ${p:,}/{u})"
-                    elif u and u != "式":
-                        return f"{item_name} (單位: {u})"
-                    return item_name
+    st.info(f"📍 {global_project} ｜ {global_date} {day_str}")
+    continuous=st.toggle("連續新增 · 保留經手人與購買地點",value=True)
+    kind=st.selectbox('記帳類別',[c['key'] for c in current_cat_config],format_func=lambda k:next(c['display'] for c in current_cat_config if c['key']==k),key='kind'+global_project)
+    income=kind in income_keys
+    prior=[r for r in active if r[1]==global_project and r[2]==kind]
+    base=L.digest([global_project,kind])
+    counter='seq'+base
+    prefix=base+str(ss.get(counter,0))
+    items=settings['items'].get(global_project,{}).get(kind,[])
+    options=list(dict.fromkeys(items+[str(r[3]) for r in reversed(prior) if r[3]]))
+    selected=st.selectbox('入帳來源' if income else '常用項目',[None]+options,format_func=lambda x:x or '自行輸入',key=prefix+'sel')
+    item=selected or st.text_input('手動輸入來源或項目',key=prefix+'manual').strip()
+    last=next((r for r in reversed(prior) if item and r[3]==item),['']*15)
+    defaults=proj_item_details.get(item,{})
+    key=prefix+L.digest(selected)
+    carry=ss.get('carry'+base,['','']) if continuous else ['','']
+    a,b=st.columns(2)
+    with a:
+        buyer=st.text_input('經手人',carry[0] or str(last[9]),key=key+'buyer')
+        loc=inv=''
+        receipt='無'
+        if not income:
+            choices=settings['locations'].get(global_project,{}).get(kind,[])
+            chosen=st.selectbox('常用購買地點',['']+choices,key=key+'locsel')
+            loc=st.text_input('購買地點',chosen or carry[1] or str(last[8]),key=key+'loc'+chosen)
+            receipt=st.radio('憑證類型',['收據','發票'],index=int(last[10]=='發票'),horizontal=True,key=key+'type')
+            if receipt=='發票': inv=st.text_input('發票號碼',key=key+'inv').strip().upper()
+        note=st.text_input('備註',key=key+'note')
+    with b:
+        direct=income or st.toggle('直接輸入總金額（數量 1）',key=key+'direct')
+        qty=1.0 if direct else st.number_input('數量',min_value=0.,value=1.,step=0.5,format='%.3f',key=key+'qty')
+        unit='次' if direct else st.text_input('單位',str(defaults.get('unit') or last[4] or '式'),key=key+'unit')
+        price=st.number_input('金額' if direct else '單價',min_value=0.,value=0. if direct else max(0.,float(defaults.get('price') or last[6] or 0)),step=1.,format='%.2f',key=key+str(direct)+'price')
+        total=L.amount(qty,price)
+        st.metric('本筆入帳' if income else '本筆支出',f'NT$ {total:,.2f}')
+        if last[3]: st.caption('已參考最近一次紀錄，請核對帶入的欄位。')
+    draft=[str(global_date),global_project,kind,item,unit,qty,price,total,loc,buyer,receipt,inv,note]
+    pending=[L.read(p) for p in queue()]
+    warn=L.duplicate(active+pending,draft)
+    ok=True
+    if warn or total>=1000000 or (receipt=='發票' and not inv):
+        st.warning(warn or ('大額交易' if total>=1000000 else '未填發票號碼'))
+        ok=st.checkbox('已核對，仍要新增',key=prefix+L.digest(draft))
+    if st.button('💾 儲存紀錄' if ss.online else '暫存至本機待同步',type='primary',key=prefix+'submit',disabled=not ok or (not ss.online and not home)):
+        if not item or not unit.strip() or total<=0: st.error('請填寫項目和單位，並確認數量、金額大於零。')
+        else:
+            token=ss.setdefault('request'+prefix+L.digest(draft),L.uid())
+            row=draft+[token,'']
+            if ss.online: save({token:row},'新增')
+            else:
+                L.atomic(home/'pending'/(token+'.json'),row)
+                ss.notice='已暫存至本機。連線恢復後請至資料保護確認補傳。'
+            ss['carry'+base]=[buyer,loc] if continuous else ['','']
+            ss[counter]=ss.get(counter,0)+1
+            st.rerun()
 
-                if conf["type"] == "income":
-                    with col1:
-                        sel = st.selectbox("入帳來源 (選單)", ["(請選擇)"] + items_list, format_func=format_item_option)
-                        man_val = st.text_input("或手動輸入來源 (若填寫則優先使用此欄位)")
-                        price = st.number_input("入帳金額 (若選單已有設定預設金額，填 0 會自動帶入)", min_value=0, step=100)
-                    with col2:
-                        buyer = st.text_input("收帳人 (經手人)")
-                        note = st.text_area("備註", height=100)
-                    sel_loc = ""; man_loc = ""; r_type = "無"; inv_no = ""; qty = 1.0; unit = "次"
-                else:
-                    with col1:
-                        sel = st.selectbox("項目內容 (選單)", ["(請選擇)"] + items_list, format_func=format_item_option)
-                        man_val = st.text_input("或手動輸入項目 (若填寫則優先使用此欄位)")
-                        
-                        locs_list = settings["locations"].get(global_project, {}).get(conf["key"], [])
-                        sel_loc = st.selectbox("購買地點 (選單)", ["(請選擇)"] + locs_list)
-                        man_loc = st.text_input("或手動輸入地點")
-                        
-                        buyer = st.text_input("購買人 (經手人)")
-                    with col2:
-                        r_type = st.radio("憑證類型", ["收據", "發票"], horizontal=True)
-                        inv_no = st.text_input("發票號碼")
-                        c_q, c_u = st.columns(2)
-                        with c_q: qty = st.number_input("數量", min_value=0.0, step=0.5, value=1.0)
-                        with c_u: unit = st.text_input("單位 (保持「式」將優先帶入預設單位)", value="式")
-                        price = st.number_input("單價/金額 (填 0 將自動帶入預設單價)", min_value=0, step=1)
-                    note = st.text_input("備註")
-
-                submitted = st.form_submit_button("💾 儲存紀錄")
-                
-                if submitted:
-                    final_item = man_val.strip() if man_val.strip() else (sel if sel != "(請選擇)" else "")
-                    
-                    if conf["type"] != "income":
-                        final_loc = man_loc.strip() if man_loc.strip() else (sel_loc if sel_loc != "(請選擇)" else "")
-                    else:
-                        final_loc = ""
-                    
-                    if not final_item:
-                        st.error("❌ 請輸入或選擇項目名稱！")
-                    else:
-                        # 串聯後台設定的預設單價與預設單位
-                        final_price = price
-                        final_unit = unit
-                        if final_item in proj_item_details:
-                            det = proj_item_details[final_item]
-                            if final_price == 0 and det.get("price", 0) > 0:
-                                final_price = det["price"]
-                            if conf["type"] != "income" and final_unit == "式" and det.get("unit") and det.get("unit") != "式":
-                                final_unit = det["unit"]
-
-                        record = {
-                            '日期': global_date, '專案': global_project, '類別': conf['key'], '項目內容': final_item,
-                            '單位': final_unit, '數量': qty, '單價': final_price, '總價': qty * final_price, '購買地點': final_loc,
-                            '經手人': buyer, '憑證類型': r_type, '發票號碼': inv_no, '備註': note
-                        }
-                        with st.spinner("正在儲存..."):
-                            if append_record(record):
-                                st.toast(f"✅ {conf['display']} ({final_item}) 儲存成功！")
-                                time.sleep(0.5)
-                                st.rerun()
 
 # --- Tab 2: 明細管理 (強化：支援在關鍵字搜尋模式下直接修改與刪除，保留所有未篩選資料) ---
 with tab_data:
@@ -746,6 +640,8 @@ with tab_data:
         year_df = proj_df[proj_df['Year'] == sel_year].copy()
         all_months = sorted(year_df['月份'].unique().tolist(), reverse=True)
         with c_filter2: sel_month = st.selectbox("編輯月份", ["整年"] + all_months, key="hist_month")
+        order=st.radio('日期排序',['由晚到早','由早到晚','原始登錄順序'],horizontal=True)
+        st.caption('整筆連動排序，不改動雲端順序。排序時保留草稿。更新只儲存該表可見列，其他操作前請先儲存。')
         with c_filter3: search_kw = st.text_input("🔍 搜尋關鍵字 (搜尋結果可直接修改或刪除)", placeholder="輸入項目、地點、經手人、備註或發票號碼...")
         
         view_df = year_df.copy()
@@ -753,11 +649,11 @@ with tab_data:
             view_df = view_df[view_df['月份'] == sel_month]
         if search_kw:
             kw_mask = (
-                view_df['項目內容'].str.contains(search_kw, case=False, na=False) |
-                view_df['備註'].str.contains(search_kw, case=False, na=False) |
-                view_df['發票號碼'].str.contains(search_kw, case=False, na=False) |
-                view_df['購買地點'].str.contains(search_kw, case=False, na=False) |
-                view_df['經手人'].str.contains(search_kw, case=False, na=False)
+                view_df['項目內容'].str.contains(search_kw, case=False, na=False, regex=False) |
+                view_df['備註'].str.contains(search_kw, case=False, na=False, regex=False) |
+                view_df['發票號碼'].str.contains(search_kw, case=False, na=False, regex=False) |
+                view_df['購買地點'].str.contains(search_kw, case=False, na=False, regex=False) |
+                view_df['經手人'].str.contains(search_kw, case=False, na=False, regex=False)
             )
             view_df = view_df[kw_mask]
         
@@ -777,16 +673,15 @@ with tab_data:
                     cat_df['星期/節日'] = cat_df['日期'].apply(lambda x: get_date_info(x)[0])
                     cols_to_show = ['_row_id', '刪除', '日期', '星期/節日', '項目內容', '單位', '數量', '單價', '總價', '購買地點', '經手人', '憑證類型', '發票號碼', '備註']
                     cols_to_show = [c for c in cols_to_show if c in cat_df.columns]
-                    cat_df_display = cat_df.sort_values('日期', ascending=False)[cols_to_show].reset_index(drop=True)
-                    
-                    # 記錄本次顯示在編輯器中的原始 _row_id 集合，確保更新或刪除時精準對應，絕不誤刪未顯示的資料
-                    displayed_row_ids = set(cat_df_display['_row_id'].dropna().astype(int).tolist())
-                    
+                    if order!='原始登錄順序': cat_df=cat_df.sort_values('日期',ascending=order=='由早到晚',kind='stable')
+                    cat_df_display=cat_df[cols_to_show].reset_index(drop=True)
+                    editor_key=L.digest([rev,global_project,conf['key'],int(sel_year),sel_month,search_kw,order])
+
                     if conf['type'] == 'income':
                         col_config = {
                             "_row_id": None,
                             "刪除": st.column_config.CheckboxColumn(width="small"),
-                            "總價": st.column_config.NumberColumn(format="$%d", disabled=True),
+                            "總價": st.column_config.TextColumn(disabled=True),
                             "日期": st.column_config.DateColumn(format="YYYY-MM-DD", width="small"),
                             "星期/節日": st.column_config.TextColumn(disabled=True, width="small"),
                             "項目內容": st.column_config.TextColumn("入帳來源"),
@@ -796,93 +691,83 @@ with tab_data:
                         col_config = {
                             "_row_id": None,
                             "刪除": st.column_config.CheckboxColumn(width="small"),
-                            "總價": st.column_config.NumberColumn(format="$%d", disabled=True),
+                            "總價": st.column_config.TextColumn(disabled=True),
                             "日期": st.column_config.DateColumn(format="YYYY-MM-DD", width="small"),
                             "星期/節日": st.column_config.TextColumn(disabled=True, width="small")
                         }
                     
-                    with st.form(key=f"form_editor_{conf['key']}"):
+                    scope=L.digest([rev,global_project,conf['key']])
+                    draft_key='draft'+scope
+                    if draft_key not in ss: ss[draft_key]={}
+                    def keep_edits(widget,ids,store_key,scope_key):
+                        for pos,values in ss[widget]['edited_rows'].items():
+                            k=ids[int(pos)]
+                            ss[store_key].setdefault(k,{}).update(values)
+                        ss[scope_key]=ss.get(scope_key,0)+1
+                    for pos,k in enumerate(cat_df_display['_row_id']):
+                        for col,val in ss[draft_key].get(k,{}).items():
+                            if col not in cat_df_display or col in ['_row_id','星期/節日','總價']: continue
+                            if col=='日期' and val:
+                                val=pd.Timestamp(val).date()
+                                cat_df_display.at[pos,'星期/節日']=get_date_info(val)[0]
+                            cat_df_display.at[pos,col]=val
+                    cat_df_display['總價']=[f'${L.amount(q,p):,.2f}' if pd.notna(q) and pd.notna(p) else '' for q,p in zip(cat_df_display['數量'],cat_df_display['單價'])]
+                    editor_key+='-'+str(ss.get(scope,0))
+                    with st.container():
                         edited_cat = st.data_editor(
-                            cat_df_display,
-                            column_config=col_config,
-                            use_container_width=True,
-                            num_rows="dynamic",
-                            key=f"editor_{conf['key']}_{sel_year}_{sel_month}_{search_kw}",
-                            hide_index=True
+                            cat_df_display, column_config=col_config, use_container_width=True,
+                            num_rows="fixed", disabled=["_row_id","總價","星期/節日"] if ss.online else True,
+                            key=editor_key,hide_index=True,on_change=keep_edits,
+                            args=(editor_key,cat_df_display['_row_id'].tolist(),draft_key,scope)
                         )
-                        
-                        c_btn1, c_btn2, _ = st.columns([1, 1, 4])
-                        with c_btn1:
-                            submit_update = st.form_submit_button("💾 更新修改")
-                        with c_btn2:
-                            submit_delete = st.form_submit_button("🗑️ 刪除選取")
-                    
-                    # --- 處理更新按鈕邏輯 (透過 _row_id 精準替換，支援搜尋模式下直接存檔) ---
-                    if submit_update:
-                        with st.spinner("正在更新資料庫..."):
-                            final_df = edited_cat.copy()
-                            if conf['type'] == 'income':
-                                final_df['數量'] = pd.to_numeric(final_df['數量'], errors='coerce').fillna(1.0)
-                                final_df['單位'] = final_df['單位'].replace("", "次").fillna("次")
-                            else:
-                                final_df['數量'] = pd.to_numeric(final_df['數量'], errors='coerce').fillna(0.0)
-                            final_df['單價'] = pd.to_numeric(final_df['單價'], errors='coerce').fillna(0.0)
-                            final_df['總價'] = final_df['數量'] * final_df['單價']
-                            final_df['類別'] = conf['key']
-                            final_df['專案'] = global_project
-                            
-                            current_full_df = df.copy()
-                            # 保留所有不在本次顯示清單中的資料列 (100% 保護其他月份或未搜尋到的資料)
-                            df_kept = current_full_df[~current_full_df['_row_id'].isin(displayed_row_ids)]
-                            df_add = final_df.drop(columns=['刪除', '星期/節日', '_row_id'], errors='ignore')
-                            
-                            if save_dataframe(pd.concat([df_kept, df_add], ignore_index=True)):
-                                st.success("更新成功！")
-                                time.sleep(0.8)
-                                st.rerun()
+                        c1,c2,c3=st.columns(3)
+                        submit_update=c1.button('💾 更新修改',key='update'+editor_key,disabled=not ss.online)
+                        submit_delete=c2.button('🗑️ 刪除選取',key='delete'+editor_key,disabled=not ss.online)
+                        if c3.button('取消本類編輯',key='reset'+editor_key):
+                            ss[draft_key]={}
+                            ss[scope]=ss.get(scope,0)+1
+                            st.rerun()
 
-                    # --- 刪除按鈕邏輯 (支援搜尋模式下直接刪除勾選項目) ---
+
+                    if submit_update:
+                        changes={}
+                        for obj in edited_cat.to_dict('records'):
+                            k=obj['_row_id']
+                            if k not in ss[draft_key]: continue
+                            original=all_rows[k]
+                            r=original.copy()
+                            for i in [0,3,4,5,6,8,9,10,11,12]:
+                                if L.FIELDS[i] not in ss[draft_key][k]: continue
+                                val=obj[L.FIELDS[i]]
+                                if i==0 and pd.isna(val): st.error('日期不可空白'); st.stop()
+                                val='' if pd.isna(val) else val
+                                if i in (5,6): val=float(val or 0)
+                                else: val=str(val)
+                                if str(val)!=str(original[i]) and val!=original[i]: r[i]=val
+                            if r==original: continue
+                            if not str(r[3]).strip() or min(float(r[5]),float(r[6]))<=0:
+                                st.error('缺少項目、數量或金額，請確認。'); st.stop()
+                            if r[5:7]!=original[5:7]: r[7]=L.amount(r[5],r[6])
+                            changes[k]=r
+                        if changes:
+                            save(changes,'修改')
+                            st.rerun()
+                        else: st.info('沒有需要更新的內容。')
+                    confirm_key='del'+editor_key
                     if submit_delete:
-                        if not edited_cat['刪除'].fillna(False).any():
-                            st.warning("請先勾選要刪除的項目")
-                        else:
-                            st.session_state[f"pending_del_df_{conf['key']}"] = edited_cat
-                            st.session_state[f"pending_del_ids_{conf['key']}"] = displayed_row_ids
-                            st.session_state[f"confirm_del_{conf['key']}"] = True
+                        ss[confirm_key]=edited_cat.loc[edited_cat['刪除']==True,'_row_id'].tolist()
+                        if not ss[confirm_key]: st.warning('請先勾選資料。')
+                    if ss.get(confirm_key):
+                        ids=ss[confirm_key]
+                        st.warning(f'移入回收筒 {len(ids)} 筆，合計 {sum(float(all_rows[k][7]) for k in ids):,.2f} 元')
+                        if st.button('確認移入回收筒',key=editor_key+'yes'):
+                            save({k:all_rows[k][:14]+[L.now()] for k in ids},'回收')
+                            ss.pop(confirm_key,None)
                             st.rerun()
-                    
-                    if st.session_state.get(f"confirm_del_{conf['key']}"):
-                        st.warning("⚠️ 確定要永久刪除勾選的資料嗎？")
-                        col_yes, col_no = st.columns(2)
-                        
-                        if col_yes.button("✔️ 是，刪除", key=f"yes_{conf['key']}"):
-                            pending_df = st.session_state.get(f"pending_del_df_{conf['key']}")
-                            pending_ids = st.session_state.get(f"pending_del_ids_{conf['key']}", set())
-                            if pending_df is not None:
-                                with st.spinner("正在刪除..."):
-                                    rows_keep = pending_df[pending_df['刪除'].fillna(False) == False].copy()
-                                    current_full_df = df.copy()
-                                    df_kept = current_full_df[~current_full_df['_row_id'].isin(pending_ids)]
-                                    df_add = rows_keep.drop(columns=['刪除', '星期/節日', '_row_id'], errors='ignore')
-                                    df_add['類別'] = conf['key']
-                                    df_add['專案'] = global_project
-                                    df_add['總價'] = pd.to_numeric(df_add['數量'], errors='coerce').fillna(0) * pd.to_numeric(df_add['單價'], errors='coerce').fillna(0)
-                                    
-                                    if save_dataframe(pd.concat([df_kept, df_add], ignore_index=True)):
-                                        st.success("已刪除")
-                                        st.session_state[f"confirm_del_{conf['key']}"] = False
-                                        st.session_state.pop(f"pending_del_df_{conf['key']}", None)
-                                        st.session_state.pop(f"pending_del_ids_{conf['key']}", None)
-                                        time.sleep(0.8)
-                                        st.rerun()
-                                        
-                        if col_no.button("❌ 否，取消", key=f"no_{conf['key']}"):
-                            st.session_state[f"confirm_del_{conf['key']}"] = False
-                            st.session_state.pop(f"pending_del_df_{conf['key']}", None)
-                            st.session_state.pop(f"pending_del_ids_{conf['key']}", None)
+                        if st.button('取消',key=editor_key+'no'):
+                            ss.pop(confirm_key,None)
                             st.rerun()
-                            
-                    st.markdown("---")
+
 
 # --- Tab 3: 收支儀表板 (修正動態收入類別計算 + 新增 Excel 報表下載) ---
 with tab_dash:
@@ -1004,7 +889,7 @@ with tab_settings:
     st.header("⚙️ 設定與管理")
     
     st.markdown("### 一、專案管理")
-    with st.expander("1. 資料備份與還原 (ZIP/CSV) - 支援安全合併與完整覆蓋", expanded=False):
+    with st.expander("1. 資料備份與還原 (ZIP/CSV) - 安全新增，保留原帳目", expanded=False):
         backup_target = st.selectbox("備份對象", ["所有專案 (完整系統)", global_project])
         st.download_button(
             f"📦 下載備份 ({backup_target})",
@@ -1012,57 +897,34 @@ with tab_settings:
             file_name=f"backup_{backup_target}_{datetime.now().strftime('%Y%m%d')}.zip",
             mime="application/zip"
         )
-        st.divider()
-        uploaded_file = st.file_uploader("📤 系統還原 (請上傳 ZIP 或 CSV)", type=['csv', 'zip'])
-        restore_mode = st.radio(
-            "還原模式 (預設採安全合併，避免誤刪既有帳務資料)",
-            ["🔄 智慧合併還原 (推薦：保留現有其他專案資料，僅更新或新增備份檔內的專案)", "⚠️ 完整覆蓋還原 (危險：清空現有全部資料，完全以備份檔取代)"],
-            index=0
-        )
+        uploaded_file=st.file_uploader('安全匯入 ZIP / CSV（僅新增缺少的帳目，既有資料及設定不覆蓋）',type=['csv','zip'])
         if uploaded_file:
-            if st.button("開始執行還原"):
-                try:
-                    is_merge = "合併" in restore_mode
-                    if uploaded_file.name.endswith('.csv'):
-                        up_df = pd.read_csv(uploaded_file)
-                        if is_merge and not df.empty and '專案' in up_df.columns:
-                            up_projs = up_df['專案'].dropna().unique().tolist()
-                            kept_df = df[~df['專案'].isin(up_projs)]
-                            merged_df = pd.concat([kept_df, up_df], ignore_index=True)
-                            save_dataframe(merged_df)
-                        else:
-                            save_dataframe(up_df)
-                        st.success("CSV 資料還原成功！")
-                    elif uploaded_file.name.endswith('.zip'):
-                        with zipfile.ZipFile(uploaded_file, 'r') as z:
-                            if 'finance_settings.json' in z.namelist():
-                                up_settings = normalize_settings(json.load(z.open('finance_settings.json')))
-                                if is_merge:
-                                    cur_s = load_settings()
-                                    for p in up_settings.get("projects", []):
-                                        if p not in cur_s["projects"]:
-                                            cur_s["projects"].append(p)
-                                        cur_s["cat_config"][p] = up_settings["cat_config"].get(p, copy.deepcopy(DEFAULT_CAT_CONFIG))
-                                        cur_s["items"][p] = up_settings["items"].get(p, {})
-                                        cur_s["locations"][p] = up_settings["locations"].get(p, {})
-                                        cur_s["item_details"][p] = up_settings.get("item_details", {}).get(p, {})
-                                    save_settings(cur_s)
-                                else:
-                                    save_settings(up_settings)
-                            if 'finance_data.csv' in z.namelist():
-                                up_df = pd.read_csv(z.open('finance_data.csv'))
-                                if is_merge and not df.empty and '專案' in up_df.columns:
-                                    up_projs = up_df['專案'].dropna().unique().tolist()
-                                    kept_df = df[~df['專案'].isin(up_projs)]
-                                    merged_df = pd.concat([kept_df, up_df], ignore_index=True)
-                                    save_dataframe(merged_df)
-                                else:
-                                    save_dataframe(up_df)
-                        st.success("ZIP 還原成功！")
-                    time.sleep(1)
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"還原失敗: {e}")
+            try:
+                raw=uploaded_file.getvalue()
+                if zipfile.is_zipfile(io.BytesIO(raw)):
+                    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                        if z.getinfo('finance_data.csv').file_size>5000000: raise ValueError()
+                        raw=z.read('finance_data.csv')
+                import csv
+                imported=list(csv.DictReader(io.StringIO(raw.decode('utf-8-sig'))))
+                additions={}
+                for obj in imported:
+                    r=[obj[c] for c in L.FIELDS]
+                    r[5:8]=[float(x) for x in r[5:8]]
+                    if r[2] not in [c['key'] for c in settings['cat_config'].get(r[1],[])]: raise ValueError()
+                    if r[7]<=0 or not r[3]: raise ValueError()
+                    if obj.get('帳目ID') in all_rows or L.duplicate(snap['rows']+list(additions.values()),r): continue
+                    k=L.uid()
+                    additions[k]=r+[k,'']
+                st.info(f'待新增 {len(additions)} 筆 ｜ 已存在或疑似重複 {len(imported)-len(additions)} 筆')
+                if additions:
+                    st.dataframe(pd.DataFrame(additions.values(),columns=L.HEADER)[L.FIELDS])
+                    if st.button('確認匯入上列資料',key=L.digest(imported)):
+                        save(additions,'匯入')
+                        st.rerun()
+            except Exception: st.error('匯入格式、專案或分類不符，請檢查備份。')
+
+
 
     with st.expander("2. 專案管理 (新增/匯入/改名/刪除)", expanded=True):
         c1, c2 = st.columns(2)
@@ -1104,9 +966,7 @@ with tab_settings:
                             if global_project in settings.get("item_details", {}):
                                 settings["item_details"][rename_proj] = settings["item_details"].pop(global_project, {})
                             save_settings(settings)
-                            if not df.empty:
-                                df.loc[df['專案'] == global_project, '專案'] = rename_proj
-                                save_dataframe(df)
+
                             st.session_state.global_project = rename_proj
                             st.success(f"專案已改名為：{rename_proj}")
                             time.sleep(0.8)
@@ -1157,7 +1017,7 @@ with tab_settings:
                     if len(settings["projects"]) <= 1: st.error("這是最後一個專案，無法刪除！")
                     else: st.session_state.del_proj_confirm = True; st.rerun()
             else:
-                st.warning(f"⚠️ 確定要刪除「{global_project}」及其收支紀錄嗎？此動作無法復原！")
+                st.warning(f"⚠️ 確定要刪除「{global_project}」及其收支紀錄嗎？仍有帳目時會阻止刪除。")
                 col_y, col_n = st.columns(2)
                 with col_y:
                     if st.button("✔️ 是，刪除"):
@@ -1167,9 +1027,7 @@ with tab_settings:
                         settings["cat_config"].pop(global_project, None)
                         settings.get("item_details", {}).pop(global_project, None)
                         save_settings(settings)
-                        if not df.empty:
-                            df = df[df['專案'] != global_project]
-                            save_dataframe(df)
+
                         st.session_state.global_project = settings["projects"][0]
                         st.session_state.del_proj_confirm = False
                         st.success("專案已刪除")
@@ -1271,6 +1129,7 @@ with tab_settings:
                     if st.button("刪除", key=f"btn_del_cat_{idx}"): st.session_state[del_cat_key] = True; st.rerun()
                 else:
                     if st.button("✔️", key=f"yes_cat_{idx}"):
+                        if len(current_cat_config)<=1: st.error("請至少保留一個分類"); st.stop()
                         current_cat_config.pop(idx)
                         settings["cat_config"][global_project] = current_cat_config
                         save_settings(settings)
@@ -1332,7 +1191,7 @@ with tab_settings:
                     curr_detail = settings["item_details"][global_project].get(it, {"price": 0, "unit": "式"})
                     
                     with ic1: rn = st.text_input("N", it, key=f"item_rn_{cat_key}_{i}", label_visibility="collapsed")
-                    with ic2: rp = st.number_input("P", value=int(curr_detail.get("price", 0)), step=100, key=f"item_rp_{cat_key}_{i}", label_visibility="collapsed")
+                    with ic2: rp = st.number_input("P", value=float(curr_detail.get("price", 0)), step=1.0, key=f"item_rp_{cat_key}_{i}", label_visibility="collapsed")
                     with ic3: ru = st.text_input("U", value=curr_detail.get("unit", "式"), key=f"item_ru_{cat_key}_{i}", label_visibility="collapsed")
                     
                     with ic4:
@@ -1343,7 +1202,6 @@ with tab_settings:
                                 if not df.empty:
                                     mask = (df['專案'] == global_project) & (df['類別'] == cat_key) & (df['項目內容'] == it)
                                     df.loc[mask, '項目內容'] = rn
-                                    save_dataframe(df)
                                 settings["item_details"][global_project].pop(it, None)
                             settings["item_details"][global_project][rn] = {"price": rp, "unit": ru}
                             save_settings(settings)
@@ -1378,7 +1236,6 @@ with tab_settings:
                                 if not df.empty:
                                     mask = (df['專案'] == global_project) & (df['類別'] == cat_key) & (df['購買地點'] == item)
                                     df.loc[mask, '購買地點'] = ren_item
-                                    save_dataframe(df)
                                 save_settings(settings)
                                 st.toast("名稱已更新")
                                 time.sleep(0.5)
@@ -1399,3 +1256,55 @@ with tab_settings:
                             if st.button("❌", key=f"no_{cat_key}_{list_type}_{i}"): st.session_state[del_sub_key] = False; st.rerun()
         else:
             st.info(f"此類別目前沒有設定常用{manage_mode_display.split()[1]}。")
+with protect:
+    st.subheader('帳本保護')
+    st.caption('每次異動會保留操作前快照。回收紀錄至少保留 90 天，不自動永久刪除。')
+    if st.button('建立雲端快照',disabled=not ss.online):
+        save({},'備份')
+        st.rerun()
+    if home:
+        st.write('待同步的本機紀錄')
+        if not pending: st.caption('沒有待同步資料')
+        for row in pending:
+            token=row[13]
+            st.write(f'{row[0]} ｜ {row[1]} ｜ {row[3]} ｜ {row[7]:,.2f}')
+            if token in all_rows:
+                if all_rows[token]!=row: st.error('識別碼相同但內容不同，請人工核對。'); continue
+                st.success('雲端已有相同紀錄，可移至已處理。')
+            reason=L.duplicate(active,row)
+            if reason and token not in all_rows:
+                if not st.checkbox(reason+'，仍要補傳',key='dupe'+token): continue
+            if row[2] not in [c['key'] for c in settings['cat_config'].get(row[1],[])]:
+                st.warning('專案或分類已變更，請先確認。'); continue
+            if st.button('確認同步' if token not in all_rows else '標為已處理',key='send'+token,disabled=not ss.online):
+                if token not in all_rows: save({token:row},'同步')
+                (home/'sent').mkdir(exist_ok=True)
+                (home/'pending'/(token+'.json')).replace(home/'sent'/(token+'.json'))
+                st.rerun()
+    st.subheader('回收筒')
+    trash=[r for r in snap['rows'] if r[14]]
+    if not trash: st.caption('目前沒有回收紀錄')
+    for r in trash:
+        st.text(f'{r[0]} ｜ {r[1]} ｜ {r[3]} ｜ {r[7]} 元 ｜ 回收於 {r[14][:10]}')
+        if st.button('復原這筆',key='recover'+r[13],disabled=not ss.online):
+            if r[2] not in [c['key'] for c in settings['cat_config'].get(r[1],[])]:
+                st.error('請先復原專案及分類。')
+            else:
+                save({r[13]:r[:14]+['']},'復原')
+                st.rerun()
+with audit:
+    st.caption('時間採台灣時間。來源為裝置類型與工作階段代碼，未驗證人員身分。')
+    if st.button('讀取操作紀錄',disabled=not ss.online):
+        try: ss.history=book().worksheet(L.LOG).get('A2:D')
+        except Exception: st.error('紀錄讀取失敗，請重新連線。')
+    if ss.get('history'):
+        st.dataframe(pd.DataFrame([L.pad(r,4) for r in ss.history[::-1]],columns=['時間','來源','操作','摘要']),hide_index=True,use_container_width=True)
+        choice=st.selectbox('操作前完整快照',list(range(len(ss.history)-1,-1,-1)),format_func=lambda i: ss.history[i][0]+' '+ss.history[i][2])
+        if home and st.button('核對並準備下載',disabled=not ss.online):
+            hist=book().worksheet(L.LOG).row_values(choice+2)
+            prior_snap=L.unpack(''.join(hist[5:]))
+            if L.digest(prior_snap)==hist[4]:
+                st.download_button('下載已核對快照',L.dumps(prior_snap),file_name='snapshot-'+str(choice)+'.json')
+            else: st.error('快照驗證失敗')
+
+
