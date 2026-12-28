@@ -570,61 +570,71 @@ income_keys = get_income_keys(current_cat_config)
 proj_item_details = settings.get("item_details", {}).get(global_project, {})
 
 with tab_entry:
-    st.info(f"📍 {global_project} ｜ {global_date} {day_str}")
+    st.info(f"📍 {global_project} ｜ 記帳日 {global_date} {day_str}")
+    st.caption("展開類別，選擇這筆款項實際發生的日期。明細與報表依各筆支出或入帳日期統計。")
     continuous=st.toggle("連續新增 · 保留經手人與購買地點",value=True)
-    kind=st.selectbox('記帳類別',[c['key'] for c in current_cat_config],format_func=lambda k:next(c['display'] for c in current_cat_config if c['key']==k),key='kind'+global_project)
-    income=kind in income_keys
-    prior=[r for r in active if r[1]==global_project and r[2]==kind]
-    base=L.digest([global_project,kind])
-    counter='seq'+base
-    prefix=base+str(ss.get(counter,0))
-    items=settings['items'].get(global_project,{}).get(kind,[])
-    options=list(dict.fromkeys(items+[str(r[3]) for r in reversed(prior) if r[3]]))
-    selected=st.selectbox('入帳來源' if income else '常用項目',[None]+options,format_func=lambda x:x or '自行輸入',key=prefix+'sel')
-    item=selected or st.text_input('手動輸入來源或項目',key=prefix+'manual').strip()
-    last=next((r for r in reversed(prior) if item and r[3]==item),['']*15)
-    defaults=proj_item_details.get(item,{})
-    key=prefix+L.digest(selected)
-    carry=ss.get('carry'+base,['','']) if continuous else ['','']
-    a,b=st.columns(2)
-    with a:
-        buyer=st.text_input('經手人',carry[0] or str(last[9]),key=key+'buyer')
-        loc=inv=''
-        receipt='無'
-        if not income:
-            choices=settings['locations'].get(global_project,{}).get(kind,[])
-            chosen=st.selectbox('常用購買地點',['']+choices,key=key+'locsel')
-            loc=st.text_input('購買地點',chosen or carry[1] or str(last[8]),key=key+'loc'+chosen)
-            receipt=st.radio('憑證類型',['收據','發票'],index=int(last[10]=='發票'),horizontal=True,key=key+'type')
-            if receipt=='發票': inv=st.text_input('發票號碼',key=key+'inv').strip().upper()
-        note=st.text_input('備註',key=key+'note')
-    with b:
-        direct=income or st.toggle('直接輸入總金額（數量 1）',key=key+'direct')
-        qty=1.0 if direct else st.number_input('數量',min_value=0.,value=1.,step=0.5,format='%.3f',key=key+'qty')
-        unit='次' if direct else st.text_input('單位',str(defaults.get('unit') or last[4] or '式'),key=key+'unit')
-        price=st.number_input('金額' if direct else '單價',min_value=0.,value=0. if direct else max(0.,float(defaults.get('price') or last[6] or 0)),step=1.,format='%.2f',key=key+str(direct)+'price')
-        total=L.amount(qty,price)
-        st.metric('本筆入帳' if income else '本筆支出',f'NT$ {total:,.2f}')
-        if last[3]: st.caption('已參考最近一次紀錄，請核對帶入的欄位。')
-    draft=[str(global_date),global_project,kind,item,unit,qty,price,total,loc,buyer,receipt,inv,note]
     pending=[L.read(p) for p in queue()]
-    warn=L.duplicate(active+pending,draft)
-    ok=True
-    if warn or total>=1000000 or (receipt=='發票' and not inv):
-        st.warning(warn or ('大額交易' if total>=1000000 else '未填發票號碼'))
-        ok=st.checkbox('已核對，仍要新增',key=prefix+L.digest(draft))
-    if st.button('💾 儲存紀錄' if ss.online else '暫存至本機待同步',type='primary',key=prefix+'submit',disabled=not ok or (not ss.online and not home)):
-        if not item or not unit.strip() or total<=0: st.error('請填寫項目和單位，並確認數量、金額大於零。')
-        else:
-            token=ss.setdefault('request'+prefix+L.digest(draft),L.uid())
-            row=draft+[token,'']
-            if ss.online: save({token:row},'新增')
-            else:
-                L.atomic(home/'pending'/(token+'.json'),row)
-                ss.notice='已暫存至本機。連線恢復後請至資料保護確認補傳。'
-            ss['carry'+base]=[buyer,loc] if continuous else ['','']
-            ss[counter]=ss.get(counter,0)+1
-            st.rerun()
+    for category in current_cat_config:
+        kind=category['key']
+        income=kind in income_keys
+        icon='💰' if income else '💸'
+        with st.expander(f"{icon} {category['display']}",expanded=False):
+            prior=[r for r in active if r[1]==global_project and r[2]==kind]
+            base=L.digest([global_project,kind])
+            counter='seq'+base
+            prefix=base+str(ss.get(counter,0))
+            date_label='入帳日期' if income else '支出日期'
+            actual_date=st.date_input(date_label,value=None,format="YYYY/MM/DD",key=prefix+'actual')
+            if actual_date:
+                st.caption(f"{actual_date} {get_date_info(actual_date)[0]} ｜ 這筆將列入 {actual_date:%Y 年 %m 月} 的帳目")
+            items=settings['items'].get(global_project,{}).get(kind,[])
+            options=list(dict.fromkeys(items+[str(r[3]) for r in reversed(prior) if r[3]]))
+            selected=st.selectbox('入帳來源' if income else '常用項目',[None]+options,format_func=lambda x:x or '自行輸入',key=prefix+'sel')
+            item=selected or st.text_input('手動輸入來源或項目',key=prefix+'manual').strip()
+            last=next((r for r in reversed(prior) if item and r[3]==item),['']*15)
+            defaults=proj_item_details.get(item,{})
+            key=prefix+L.digest(selected)
+            carry=ss.get('carry'+base,['','']) if continuous else ['','']
+            a,b=st.columns(2)
+            with a:
+                buyer=st.text_input('經手人',carry[0] or str(last[9]),key=key+'buyer')
+                loc=inv=''
+                receipt='無'
+                if not income:
+                    choices=settings['locations'].get(global_project,{}).get(kind,[])
+                    chosen=st.selectbox('常用購買地點',['']+choices,key=key+'locsel')
+                    loc=st.text_input('購買地點',chosen or carry[1] or str(last[8]),key=key+'loc'+chosen)
+                    receipt=st.radio('憑證類型',['收據','發票'],index=int(last[10]=='發票'),horizontal=True,key=key+'type')
+                    if receipt=='發票': inv=st.text_input('發票號碼',key=key+'inv').strip().upper()
+                note=st.text_input('備註',key=key+'note')
+            with b:
+                direct=income or st.toggle('直接輸入總金額（數量 1）',key=key+'direct')
+                qty=1.0 if direct else st.number_input('數量',min_value=0.,value=1.,step=0.5,format='%.3f',key=key+'qty')
+                unit='次' if direct else st.text_input('單位',str(defaults.get('unit') or last[4] or '式'),key=key+'unit')
+                price=st.number_input('金額' if direct else '單價',min_value=0.,value=0. if direct else max(0.,float(defaults.get('price') or last[6] or 0)),step=1.,format='%.2f',key=key+str(direct)+'price')
+                total=L.amount(qty,price)
+                st.metric('本筆入帳' if income else '本筆支出',f'NT$ {total:,.2f}')
+                if last[3]: st.caption('已參考最近一次紀錄，請核對帶入的欄位。')
+            draft=[str(actual_date) if actual_date else '',global_project,kind,item,unit,qty,price,total,loc,buyer,receipt,inv,note]
+            warn=L.duplicate(active+pending,draft) if actual_date else ''
+            ok=True
+            if warn or total>=1000000 or (receipt=='發票' and not inv):
+                st.warning(warn or ('大額交易' if total>=1000000 else '未填發票號碼'))
+                ok=st.checkbox('已核對，仍要新增',key=prefix+L.digest(draft))
+            if st.button('💾 儲存紀錄' if ss.online else '暫存至本機待同步',type='primary',key=prefix+'submit',disabled=not ok or (not ss.online and not home)):
+                if not actual_date: st.error(f'請選擇本筆{date_label}。')
+                elif not item or not unit.strip() or total<=0: st.error('請填寫項目和單位，並確認數量、金額大於零。')
+                else:
+                    token=ss.setdefault('request'+prefix+L.digest(draft),L.uid())
+                    row=draft+[token,'']
+                    if ss.online: save({token:row},'新增')
+                    else:
+                        L.atomic(home/'pending'/(token+'.json'),row)
+                        ss.notice='已暫存至本機。連線恢復後請至資料保護確認補傳。'
+                    ss['carry'+base]=[buyer,loc] if continuous else ['','']
+                    ss[counter]=ss.get(counter,0)+1
+                    st.rerun()
+
 
 
 # --- Tab 2: 明細管理 (強化：支援在關鍵字搜尋模式下直接修改與刪除，保留所有未篩選資料) ---
