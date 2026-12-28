@@ -569,7 +569,24 @@ current_cat_config = settings["cat_config"].get(global_project, copy.deepcopy(DE
 income_keys = get_income_keys(current_cat_config)
 proj_item_details = settings.get("item_details", {}).get(global_project, {})
 
-with tab_entry:
+def group(label):
+    st.markdown(f'<div class="fin-group">{label}</div>',unsafe_allow_html=True)
+st.markdown('''<style>
+.st-key-finentry summary{background:#f1f5fa;color:#203c60;border-radius:8px}
+.st-key-finentry summary p{font-weight:600}
+.st-key-finentry [data-testid="stVerticalBlock"]{gap:.6rem}
+.st-key-finentry [data-baseweb="input"],.st-key-finentry [data-baseweb="select"]>div{background:white;border-color:#d3dce7}
+.st-key-finentry [data-baseweb="input"]:focus-within{border-color:#2667ae}
+.st-key-finentry button[kind="primary"]{background:#1b508c;border-color:#1b508c;color:white}
+.st-key-finentry button[kind="primary"]:hover{background:#103963}
+.fin-group{color:#20476e;font-size:.96rem;font-weight:700;border-left:4px solid #3974b1;padding-left:.6rem;margin:.4rem 0 .1rem}
+.fin-label{font-size:.875rem;margin-bottom:.4rem}
+.fin-amount{font-weight:650;font-size:1.2rem;color:#b33b32;padding:.2rem 0}
+.fin-sum{background:#edf4fb;padding:.55rem .8rem;border-radius:8px;color:#334b62;font-size:.92rem}
+.fin-sum b{font-size:1.15rem}
+@media(max-width:640px){.st-key-finentry [data-testid="stHorizontalBlock"]{flex-wrap:wrap;gap:.45rem}.st-key-finentry [data-testid="stColumn"]{min-width:100%}.st-key-finentry button[kind="primary"]{min-height:46px}}
+</style>''',unsafe_allow_html=True)
+with tab_entry,st.container(key='finentry'):
     st.info(f"📍 {global_project} ｜ 記帳日 {global_date} {day_str}")
     st.caption("展開類別，選擇這筆款項實際發生的日期。明細與報表依各筆支出或入帳日期統計。")
     continuous=st.toggle("連續新增 · 保留經手人與購買地點",value=True)
@@ -577,51 +594,94 @@ with tab_entry:
     for category in current_cat_config:
         kind=category['key']
         income=kind in income_keys
-        icon='💰' if income else '💸'
+        icon='💰' if income else {'施工耗材':'🧱','工具設備':'🛠️','雜貨類':'📦','交通費':'🚗','維修費':'🔧','五金雜貨':'🔩'}.get(kind,'💸')
         with st.expander(f"{icon} {category['display']}",expanded=False):
             prior=[r for r in active if r[1]==global_project and r[2]==kind]
             base=L.digest([global_project,kind])
             counter='seq'+base
             prefix=base+str(ss.get(counter,0))
-            date_label='入帳日期' if income else '支出日期'
-            actual_date=st.date_input(date_label,value=None,format="YYYY/MM/DD",key=prefix+'actual')
-            if actual_date:
-                st.caption(f"{actual_date} {get_date_info(actual_date)[0]} ｜ 這筆將列入 {actual_date:%Y 年 %m 月} 的帳目")
-            items=settings['items'].get(global_project,{}).get(kind,[])
-            options=list(dict.fromkeys(items+[str(r[3]) for r in reversed(prior) if r[3]]))
-            selected=st.selectbox('入帳來源' if income else '常用項目',[None]+options,format_func=lambda x:x or '自行輸入',key=prefix+'sel')
-            item=selected or st.text_input('手動輸入來源或項目',key=prefix+'manual').strip()
-            last=next((r for r in reversed(prior) if item and r[3]==item),['']*15)
-            defaults=proj_item_details.get(item,{})
-            key=prefix+L.digest(selected)
             carry=ss.get('carry'+base,['','']) if continuous else ['','']
-            a,b=st.columns(2)
-            with a:
-                buyer=st.text_input('經手人',carry[0] or str(last[9]),key=key+'buyer')
-                loc=inv=''
-                receipt='無'
-                if not income:
-                    choices=settings['locations'].get(global_project,{}).get(kind,[])
-                    chosen=st.selectbox('常用購買地點',['']+choices,key=key+'locsel')
-                    loc=st.text_input('購買地點',chosen or carry[1] or str(last[8]),key=key+'loc'+chosen)
-                    receipt=st.radio('憑證類型',['收據','發票'],index=int(last[10]=='發票'),horizontal=True,key=key+'type')
-                    if receipt=='發票': inv=st.text_input('發票號碼',key=key+'inv').strip().upper()
-                note=st.text_input('備註',key=key+'note')
-            with b:
-                direct=income or st.toggle('直接輸入總金額（數量 1）',key=key+'direct')
-                qty=1.0 if direct else st.number_input('數量',min_value=0.,value=1.,step=0.5,format='%.3f',key=key+'qty')
-                unit='次' if direct else st.text_input('單位',str(defaults.get('unit') or last[4] or '式'),key=key+'unit')
-                price=st.number_input('金額' if direct else '單價',min_value=0.,value=0. if direct else max(0.,float(defaults.get('price') or last[6] or 0)),step=1.,format='%.2f',key=key+str(direct)+'price')
+            options=list(dict.fromkeys(settings['items'].get(global_project,{}).get(kind,[])+[str(r[3]) for r in reversed(prior) if r[3]]))
+            locations=list(dict.fromkeys(settings['locations'].get(global_project,{}).get(kind,[])+[str(r[8]) for r in reversed(prior) if r[8]]))
+            def fill_item(tag,records,details,keep,places):
+                val=ss[tag+'sel'] or ''
+                last=next((r for r in reversed(records) if r[3]==val),['']*15)
+                det=details.get(val,{})
+                ss[tag+'item']=val
+                if not ss.get(tag+'buyer'): ss[tag+'buyer']=keep[0] or str(last[9])
+                if not ss.get(tag+'places') and (not ss.get(tag+'loc') or ss.get(tag+'loc')==ss.get(tag+'auto')):
+                    ss[tag+'auto']=ss[tag+'loc']=keep[1] or str(last[8])
+                    if ss[tag+'loc'] in places: ss[tag+'places']=ss[tag+'loc']
+                ss[tag+'unit']=str(det.get('unit') or last[4] or '式')
+                ss[tag+'price']=max(0.,float(det.get('price') or last[6] or 0))
+                ss[tag+'type']='發票' if last[10]=='發票' else '收據'
+            def put_location(tag):
+                ss[tag+'loc']=ss[tag+'places'] or ''
+            def money(v): return f'NT$ {v:,.0f}' if v==int(v) else f'NT$ {v:,.2f}'
+            date_label='入帳日期' if income else '支出日期'
+            group('基本資料')
+            d,i,h=st.columns([1,1.55,1])
+            actual_date=d.date_input(date_label+' *',value=None,format="YYYY/MM/DD",key=prefix+'actual')
+            selected=i.selectbox('常用來源' if income else '常用項目',[None]+options,format_func=lambda x:x or '自行輸入',key=prefix+'sel',on_change=fill_item,args=(prefix,prior,proj_item_details,carry,locations))
+            ss.setdefault(prefix+'buyer',carry[0])
+            buyer=h.text_input('經手人',key=prefix+'buyer')
+            loc=inv=''
+            receipt='無'
+            if income:
+                x,y,z=st.columns([1.25,1,1.35])
+                item=x.text_input('入帳來源 *',key=prefix+'item',placeholder='選擇常用來源或直接填寫').strip()
+                price=y.number_input('入帳金額 *',min_value=0.,step=1.,format='%.2f',key=prefix+'amt')
+                note=z.text_input('備註',key=prefix+'note',placeholder='選填')
+                qty,unit,total=1.,'次',L.amount(1,price)
+            else:
+
+                x,y=st.columns(2)
+                item=x.text_input('項目內容 *',key=prefix+'item',placeholder='選擇常用項目或直接填寫').strip()
+                ss.setdefault(prefix+'loc',carry[1])
+                if locations: ss.setdefault(prefix+'places',carry[1] if carry[1] in locations else None)
+                if locations:
+                    y.selectbox('購買地點',[None]+locations,format_func=lambda v:v or '自行輸入地點',key=prefix+'places',on_change=put_location,args=(prefix,))
+                if not locations or not ss.get(prefix+'places'):
+                    loc=y.text_input('購買地點',key=prefix+'loc',placeholder='輸入店家或地點',label_visibility='collapsed' if locations else 'visible')
+                else: loc=ss[prefix+'places']
+                group('金額明細')
+                direct=st.radio('計算方式',['數量 × 單價','直接輸入金額'],horizontal=True,key=prefix+'mode',label_visibility='collapsed')=='直接輸入金額'
+                if direct:
+                    c,t=st.columns([2,1])
+                    qty,unit=1.,'次'
+                    price=c.number_input('支出金額 *',min_value=0.,step=1.,format='%.2f',key=prefix+'amt')
+                else:
+                    q,u,c,t=st.columns([1,1,1.3,1.35])
+                    qty=q.number_input('數量 *',min_value=0.,value=1.,step=.5,format='%.3f',key=prefix+'qty')
+                    ss.setdefault(prefix+'unit','式')
+                    unit=u.text_input('單位 *',key=prefix+'unit')
+                    price=c.number_input('單價 *',min_value=0.,step=1.,format='%.2f',key=prefix+'price')
                 total=L.amount(qty,price)
-                st.metric('本筆入帳' if income else '本筆支出',f'NT$ {total:,.2f}')
-                if last[3]: st.caption('已參考最近一次紀錄，請核對帶入的欄位。')
+                t.markdown(f'<div class="fin-label">本筆總金額</div><div class="fin-amount">{money(total)}</div>',unsafe_allow_html=True)
+                group('憑證與備註')
+                r,f=st.columns([1,2.3])
+                receipt=r.radio('憑證類型',['收據','發票'],horizontal=True,key=prefix+'type')
+                if receipt=='發票':
+                    f,n=f.columns([1,1.4])
+                    inv=f.text_input('發票號碼',key=prefix+'inv',placeholder='例 AB12345678').strip().upper()
+                else: n=f
+                note=n.text_input('備註',key=prefix+'note',placeholder='選填')
             draft=[str(actual_date) if actual_date else '',global_project,kind,item,unit,qty,price,total,loc,buyer,receipt,inv,note]
             warn=L.duplicate(active+pending,draft) if actual_date else ''
             ok=True
             if warn or total>=1000000 or (receipt=='發票' and not inv):
                 st.warning(warn or ('大額交易' if total>=1000000 else '未填發票號碼'))
                 ok=st.checkbox('已核對，仍要新增',key=prefix+L.digest(draft))
-            if st.button('💾 儲存紀錄' if ss.online else '暫存至本機待同步',type='primary',key=prefix+'submit',disabled=not ok or (not ss.online and not home)):
+            summary,reset,submit=st.columns([3,1,1.4],vertical_alignment='center')
+            caption='本筆入帳' if income else '本筆支出'
+            color='#107550' if income else '#b33b32'
+            when=actual_date.strftime('%Y/%m/%d') if actual_date else '尚未選擇日期'
+            summary.markdown(f'<div class="fin-sum">{when}　{caption}　<b style="color:{color}">{money(total)}</b></div>',unsafe_allow_html=True)
+            def clear_entry(category_id,seq):
+                ss.pop('carry'+category_id,None)
+                ss[seq]=ss.get(seq,0)+1
+            reset.button('清空',key=prefix+'clear',use_container_width=True,on_click=clear_entry,args=(base,counter))
+            if submit.button('💾 儲存紀錄' if ss.online else '暫存至本機待同步',type='primary',key=prefix+'submit',use_container_width=True,disabled=not ok or (not ss.online and not home)):
                 if not actual_date: st.error(f'請選擇本筆{date_label}。')
                 elif not item or not unit.strip() or total<=0: st.error('請填寫項目和單位，並確認數量、金額大於零。')
                 else:
