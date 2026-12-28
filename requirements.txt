@@ -8,3 +8,4 @@ google-auth-oauthlib==1.2.1
 requests==2.32.3
 watchdog==4.0.2
 openpyxl
+pyarrow==17.0.0
