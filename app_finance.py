@@ -592,6 +592,7 @@ with tab_entry,st.container(key='finentry'):
     continuous=st.toggle("連續新增 · 保留經手人與購買地點",value=True)
     pending=[L.read(p) for p in queue()]
     for category in current_cat_config:
+        if category.get('archived'): continue
         kind=category['key']
         income=kind in income_keys
         icon='💰' if income else {'施工耗材':'🧱','工具設備':'🛠️','雜貨類':'📦','交通費':'🚗','維修費':'🔧','五金雜貨':'🔩'}.get(kind,'💸')
@@ -601,8 +602,8 @@ with tab_entry,st.container(key='finentry'):
             counter='seq'+base
             prefix=base+str(ss.get(counter,0))
             carry=ss.get('carry'+base,['','']) if continuous else ['','']
-            options=list(dict.fromkeys(settings['items'].get(global_project,{}).get(kind,[])+[str(r[3]) for r in reversed(prior) if r[3]]))
-            locations=list(dict.fromkeys(settings['locations'].get(global_project,{}).get(kind,[])+[str(r[8]) for r in reversed(prior) if r[8]]))
+            options=list(dict.fromkeys(settings['items'].get(global_project,{}).get(kind,[])+[str(r[3]) for r in reversed(prior) if r[3] and r[3] not in category.get('hidden_items',[])]))
+            locations=list(dict.fromkeys(settings['locations'].get(global_project,{}).get(kind,[])+[str(r[8]) for r in reversed(prior) if r[8] and r[8] not in category.get('hidden_locations',[])]))
             def fill_item(tag,records,details,keep,places):
                 val=ss[tag+'sel'] or ''
                 last=next((r for r in reversed(records) if r[3]==val),['']*15)
@@ -978,17 +979,98 @@ with tab_settings, st.container(key="financeadmin"):
     cats=current_cat_config
     project_rows=[r for r in snap['rows'] if r[1]==project]
     st.markdown(f'<div class="admin-head"><strong>設定與管理　/　{html.escape(project)}</strong><span>{len(cats)} 個類別　·　{sum(not r[14] for r in project_rows):,} 筆帳目</span></div>',unsafe_allow_html=True)
-    common,category_tab,projects,backups=st.tabs(['常用項目與地點','記帳類別','專案管理','備份與匯入'])
+    category_tab,common,projects,backups=st.tabs(['記帳類別','常用項目與地點','專案管理','備份與匯入'])
     PK=L.digest([project,rev])
     def finish_admin():
         save_settings(settings)
         st.rerun()
-    def remove_choice(label,choices,tag,helptext):
-        with st.expander('移除'+label):
-            st.caption(helptext)
-            choice=st.selectbox('要移除的'+label,choices,key=tag+'choice')
-            ok=st.checkbox(f'確認移除「{choice}」',key=tag+str(choice)+'ok')
-            if st.button('確認移除',key=tag+'rm',disabled=not ok): return choice
+    def request_change(scope, i, act, payload=None):
+        ss['admin_pending']=(scope,i,act,payload)
+    def pending_for(scope,i):
+        req=ss.get('admin_pending')
+        return req[2:] if req and req[:2]==(scope,i) else ('',None)
+    def confirm_change(key,act,message):
+        st.warning(message)
+        yes,no=st.columns(2)
+        no.button('取消',key=key+'cancel',on_click=ss.pop,args=('admin_pending',None),use_container_width=True)
+        if yes.button('確認'+act,key=key+act+'confirm',type='primary',disabled=not ss.online,use_container_width=True):
+            ss.pop('admin_pending',None)
+            return True
+        return False
+    def manage_row(seq,i,scope,category=False):
+        row=seq[i]
+        original=row['display'] if category else row
+        name_of=lambda x:x['display'] if category else x
+        kind_label='記帳類別' if category else label
+        key=scope+'-row-'+str(i)
+        has_price=not category and priced
+        field='購買地點' if not category and is_place else '項目內容'
+        if category:
+            linked=sum(r[2]==row['key'] for r in project_rows)
+            archived=row.get('archived',False)
+            badge='已停用' if archived else ('入帳' if row['type']=='income' else '支出')
+        else:
+            linked=sum(r[1]==project and r[2]==ck and r[8 if is_place else 3]==original for r in active)
+            badge=''
+        edit='編輯' if has_price else '更名'
+        remove='恢復' if category and archived else ('停用' if category and linked else '刪除')
+        locked=category and not archived and sum(not c.get('archived') for c in seq)<=1
+        with st.container(border=True):
+            desc,up,down,modify,delete=st.columns([4.6,1,1,1.2,1.1],vertical_alignment='center',gap='small')
+            desc.markdown(f"**{html.escape(original)}**" if category else f"**{i+1:02d}　{html.escape(original)}**")
+            if has_price:
+                attr=details.get(original,{})
+                desc.caption(f"預設單價 NT$ {float(attr.get('price') or 0):,.2f}　／　{attr.get('unit','式')}")
+            elif category: desc.caption(f"{badge}　·　關聯 {linked} 筆（含回收筒）")
+            for col,action,caption,disabled in [(up,'上移','↑ 上移',i==0),(down,'下移','↓ 下移',i==len(seq)-1),(modify,edit,edit,False),(delete,remove,remove,locked)]:
+                col.button(caption,key=key+action,disabled=disabled or not ss.online,use_container_width=True,on_click=request_change,args=(scope,i,action),help='至少保留一個啟用類別' if disabled and col is delete else None)
+            act,_=pending_for(scope,i)
+            if not act: return
+            if act in ('上移','下移'):
+                j=i+(-1 if act=='上移' else 1)
+                if 0<=j<len(seq) and confirm_change(key,act,f'「{original}」從第 {i+1} 位移到第 {j+1} 位，與「{name_of(seq[j])}」交換。只調整顯示順序。'):
+                    seq[i],seq[j]=seq[j],seq[i]
+                    finish_admin()
+            elif act==edit:
+                new=st.text_input('新名稱',original,key=key+'title').strip()
+                if has_price:
+                    left_price,right_unit=st.columns(2)
+                    price=left_price.number_input('預設單價',min_value=0.,value=float(attr.get('price') or 0),key=key+'price')
+                    unit=right_unit.text_input('單位',attr.get('unit','式'),key=key+'unit').strip()
+                bad=not new or any(n!=i and name_of(other)==new for n,other in enumerate(seq))
+                if bad or (has_price and not unit):
+                    st.error('名稱不可空白或重複，單位不可空白。')
+                    st.button('取消',key=key+'back',on_click=ss.pop,args=('admin_pending',None))
+                    return
+                note='收支類型及原有帳目維持不變。' if category else (f'將同步更名 {linked} 筆本專案此類別的有效明細。' if new!=original else '只調整預設值，不修改歷史金額。')
+                if confirm_change(key,act,f'「{original}」→「{new}」。{note}'):
+                    if category: row['display']=new
+                    else:
+                        seq[i]=new
+                        if new!=original:
+                            mask=(df['專案']==project)&(df['類別']==ck)&(df[field]==original)
+                            df.loc[mask,field]=new
+                        if not is_place:
+                            if has_price: details[new]={'price':price,'unit':unit}
+                            else: details.setdefault(new,details.get(original,{}).copy())
+                            if not any(original in x for x in settings['items'][project].values()): details.pop(original,None)
+                    finish_admin()
+            elif act==remove and not locked:
+                if act=='停用': note=f'已有 {linked} 筆關聯紀錄，停用後從填寫區隱藏，明細和報表保留，可隨時恢復。'
+                elif act=='恢復': note='重新顯示於填寫區。'
+                elif category: note='此類別沒有帳目，將從類別清單刪除。'
+                else: note=f'只從常用清單刪除，保留原有 {linked} 筆明細。'
+                if confirm_change(key,act,f'{act}{kind_label}「{original}」？{note}'):
+                    if category and act!='刪除': row['archived']=act=='停用'
+                    else:
+                        seq.pop(i)
+                        if not category:
+                            hidden=lookup[ck].setdefault('hidden_'+bucket,[])
+                            if original not in hidden: hidden.append(original)
+                            if not is_place and not any(original in x for x in settings['items'][project].values()): details.pop(original,None)
+                    finish_admin()
+
+
     with common:
         left,right=st.columns([1.35,1],vertical_alignment='center')
         lookup={c['key']:c for c in cats}
@@ -1005,47 +1087,32 @@ with tab_settings, st.container(key="financeadmin"):
         details=settings.setdefault('item_details',{}).setdefault(project,{})
         tag=L.digest([PK,ck,bucket])
         priced=not is_place and not is_income
-        def item_form(original,idx):
-            editing=original is not None
-            attrs=details.get(original,{})
-            with st.form('admin-line'+tag+str(idx),clear_on_submit=not editing):
-                cols=st.columns([2.5,1.2,1,1] if priced else [4,1],vertical_alignment='bottom')
-                name=cols[0].text_input(label+'名稱',value=original or '',placeholder='輸入新的'+label).strip()
-                if priced:
-                    price=cols[1].number_input('預設單價',min_value=0.,value=float(attrs.get('price',0)),step=1.)
-                    unit=cols[2].text_input('單位',value=attrs.get('unit','式')).strip()
-                with cols[-1]:
-                    submit=st.form_submit_button('儲存' if editing else '＋ 加入',type='secondary' if editing else 'primary',use_container_width=True)
-                if submit:
-                    if not name or (priced and not unit): st.error('請填寫名稱和必要欄位。'); return
-                    if name!=original and name in values: st.error('這個名稱已在清單中。'); return
-                    if editing:
-                        values[idx]=name
-                        if name!=original:
-                            field='購買地點' if is_place else '項目內容'
-                            mask=(df['專案']==project)&(df['類別']==ck)&(df[field]==original)
-                            df.loc[mask,field]=name
-                            if not is_place and not any(original in lst for lst in settings['items'][project].values()):
-                                details.pop(original,None)
-                    else: values.append(name)
-                    if not is_place:
-                        if priced and (editing or name not in details): details[name]={'price':price,'unit':unit}
-                        else: details.setdefault(name,attrs.copy() or {'price':0,'unit':'次'})
-                    finish_admin()
         group('新增'+label)
-        item_form(None,-1)
+        with st.form('add-'+tag,clear_on_submit=False):
+            cols=st.columns([2.5,1.2,1,1] if priced else [4,1],vertical_alignment='bottom')
+            name=cols[0].text_input(label+'名稱',placeholder='輸入新的'+label).strip()
+            price=cols[1].number_input('預設單價',min_value=0.,step=1.) if priced else 0
+            unit=cols[2].text_input('單位',value='式').strip() if priced else '次'
+            with cols[-1]: add=st.form_submit_button('＋ 加入',type='primary',use_container_width=True)
+            if add:
+                ss.pop('admin_pending',None)
+                if not name or name in values or not unit: st.error('請填寫名稱、單位並避免重複。')
+                else: request_change(tag,-1,'新增',(name,price,unit))
+        act,payload=pending_for(tag,-1)
+        if act:
+            name,price,unit=payload
+            extra=f'，預設單價 {price:,.2f} 元／{unit}' if priced else ''
+            if confirm_change(tag+'add',act,f'要在「{lookup[ck]["display"]}」新增{label}「{name}」{extra}？'):
+                values.append(name)
+                if not is_place: details.setdefault(name,dict(price=price,unit=unit))
+                finish_admin()
         group(f'常用{label}　·　{len(values)} 筆')
         if values:
             st.caption('改名會同步更新本專案此類別的既有明細。調整預設單價或單位只影響後續輸入。' if priced else '改名會同步更新本專案此類別的既有明細。')
             query=st.text_input('搜尋'+label,placeholder='輸入關鍵字篩選',key=tag+'search').strip().casefold() if len(values)>6 else ''
             matches=[(i,v) for i,v in enumerate(values) if query in v.casefold()]
             if not matches: st.caption('找不到符合的名稱。')
-            for idx,v in matches: item_form(v,idx)
-            removed=remove_choice(label,values,tag,'只移出常用清單，已登錄的帳目會保留。')
-            if removed:
-                values.remove(removed)
-                if not is_place and not any(removed in lst for lst in settings['items'][project].values()): details.pop(removed,None)
-                finish_admin()
+            for idx,v in matches: manage_row(values,idx,tag)
         else: st.caption('尚未設定，請從上方新增。')
     with category_tab:
         group('新增記帳類別')
@@ -1055,29 +1122,19 @@ with tab_settings, st.container(key="financeadmin"):
             ctype=b.selectbox('收支類型',['支出','入帳'])
             with c: create=st.form_submit_button('＋ 新增',type='primary',use_container_width=True)
             if create:
+                ss.pop('admin_pending',None)
                 if not cname or any(cname in (x['key'],x['display']) for x in cats): st.error('請輸入未使用的類別名稱。')
-                else:
-                    cats.append(dict(key=cname,display=cname,type='expense' if ctype=='支出' else 'income'))
-                    for keyname in ['items','locations']: settings[keyname][project].setdefault(cname,[])
-                    finish_admin()
-        group('調整類別名稱')
-        st.caption('名稱會同步顯示於記帳與明細頁，原有收支類型不變。')
-        for i,cat in enumerate(cats):
-            with st.form('admin-cat-edit'+PK+str(i)):
-                a,b,c=st.columns([1.2,3,1],vertical_alignment='bottom')
-                a.write('入帳' if cat['type']=='income' else '支出')
-                title=b.text_input('顯示名稱',value=cat['display']).strip()
-                with c: changed=st.form_submit_button('儲存',use_container_width=True)
-                if changed:
-                    if not title or any(x['display']==title for x in cats if x!=cat): st.error('名稱不可空白或重複。')
-                    else: cat['display']=title;finish_admin()
-        removable=[x['display'] for x in cats if not any(r[2]==x['key'] for r in project_rows)]
-        if removable and len(cats)>1:
-            remove_cat=remove_choice('類別',removable,'cat'+PK,'只能移除沒有帳目及回收紀錄的類別。')
-            if remove_cat:
-                cats.remove(next(x for x in cats if x['display']==remove_cat))
+                else: request_change(PK,-1,'新增',(cname,ctype))
+        act,payload=pending_for(PK,-1)
+        if act:
+            cname,ctype=payload
+            if confirm_change(PK+'add',act,f'在「{project}」新增{ctype}類別「{cname}」？'):
+                cats.append(dict(key=cname,display=cname,type='expense' if ctype=='支出' else 'income'))
+                for keyname in ['items','locations']: settings[keyname][project].setdefault(cname,[])
                 finish_admin()
-        else: st.caption('已有帳目、回收紀錄或只剩一個類別時，無法移除。')
+        group('管理記帳類別')
+        st.caption('上移或下移可調整填寫與明細順序。已有帳目的類別可停用及恢復，空白類別可刪除。')
+        for i in range(len(cats)): manage_row(cats,i,PK,True)
     with projects:
         c1,c2=st.columns(2)
         with c1:
