@@ -959,7 +959,7 @@ with tab_settings, st.container(key="financeadmin"):
     import html
     st.markdown("""<style>
     .st-key-financeadmin{max-width:1120px;margin:0 auto;padding:10px 0 26px}
-    .st-key-financeadmin .admin-head{display:flex;flex-wrap:wrap;gap:8px 20px;justify-content:space-between;align-items:center;padding:18px 22px;border-radius:12px;background:#edf4fb;color:#244967}
+    .st-key-financeadmin [data-testid="stElementContainer"]{max-width:100%!important;box-sizing:border-box}.st-key-financeadmin .admin-head{display:flex;flex-wrap:wrap;gap:8px 20px;justify-content:space-between;align-items:center;padding:18px 22px;border-radius:12px;background:#edf4fb;color:#244967}
     .admin-head strong{font-size:1.16rem;overflow-wrap:anywhere}.admin-head span{font-size:.91rem}
     .st-key-financeadmin [data-baseweb="tab-list"]{gap:14px;border-bottom:1px solid #dae4ed}
     .st-key-financeadmin [data-baseweb="tab-highlight"]{background:#22588d}
@@ -972,7 +972,7 @@ with tab_settings, st.container(key="financeadmin"):
     .st-key-financeadmin button[kind*="primary" i]:hover{background:#103961}
     .st-key-financeadmin details summary{background:#f3f7fa;color:#20476e;border-radius:9px}
     .st-key-financeadmin .st-key-adminDanger summary{background:#fff4f1;color:#a0342c}
-    @media(max-width:680px){.st-key-financeadmin .admin-head{padding:12px}.st-key-financeadmin [data-baseweb=tab-list]{gap:8px;overflow:auto}.st-key-financeadmin [role=tab] p{font-size:.88rem}.st-key-financeadmin [data-testid=stForm]{padding:12px}}
+    @media(max-width:680px){.st-key-financeadmin [data-testid="stElementContainer"]{max-width:100%!important;box-sizing:border-box}.st-key-financeadmin .admin-head{padding:12px}.st-key-financeadmin [data-baseweb=tab-list]{gap:8px;overflow:auto}.st-key-financeadmin [role=tab] p{font-size:.88rem}.st-key-financeadmin [data-testid=stForm]{padding:12px}}
     </style>""",unsafe_allow_html=True)
     project=global_project
     cats=current_cat_config
