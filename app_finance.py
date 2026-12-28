@@ -955,19 +955,232 @@ with tab_dash:
                 st.caption("未安裝 openpyxl，無法匯出 Excel")
 
 # --- Tab 4: 設定與管理 (修復新增專案崩潰 Bug + 安全備份還原合併機制) ---
-with tab_settings:
-    st.header("⚙️ 設定與管理")
-    
-    st.markdown("### 一、專案管理")
-    with st.expander("1. 資料備份與還原 (ZIP/CSV) - 安全新增，保留原帳目", expanded=False):
-        backup_target = st.selectbox("備份對象", ["所有專案 (完整系統)", global_project])
+with tab_settings, st.container(key="financeadmin"):
+    import html
+    st.markdown("""<style>
+    .st-key-financeadmin{max-width:1120px;margin:0 auto;padding:10px 0 26px}
+    .st-key-financeadmin .admin-head{display:flex;flex-wrap:wrap;gap:8px 20px;justify-content:space-between;align-items:center;padding:18px 22px;border-radius:12px;background:#edf4fb;color:#244967}
+    .admin-head strong{font-size:1.16rem;overflow-wrap:anywhere}.admin-head span{font-size:.91rem}
+    .st-key-financeadmin [data-baseweb="tab-list"]{gap:14px;border-bottom:1px solid #dae4ed}
+    .st-key-financeadmin [data-baseweb="tab-highlight"]{background:#22588d}
+    .st-key-financeadmin [role="tab"] p{font-size:1rem;font-weight:600}
+    .st-key-financeadmin [role="tab"][aria-selected="true"]{color:#174f87}
+    .st-key-financeadmin [data-testid="stForm"]{padding:16px;border:1px solid #dbe4ed;border-radius:12px}
+    .st-key-financeadmin [data-baseweb=input],.st-key-financeadmin [data-baseweb=select]>div{border-color:#cedae6;background:#fff;color:#183953}
+    .st-key-financeadmin [data-baseweb=input]:focus-within{border-color:#2979b8}
+    .st-key-financeadmin button[kind*="primary" i]{background:#1c548a;border-color:#1c548a;color:white}
+    .st-key-financeadmin button[kind*="primary" i]:hover{background:#103961}
+    .st-key-financeadmin details summary{background:#f3f7fa;color:#20476e;border-radius:9px}
+    .st-key-financeadmin .st-key-adminDanger summary{background:#fff4f1;color:#a0342c}
+    @media(max-width:680px){.st-key-financeadmin .admin-head{padding:12px}.st-key-financeadmin [data-baseweb=tab-list]{gap:8px;overflow:auto}.st-key-financeadmin [role=tab] p{font-size:.88rem}.st-key-financeadmin [data-testid=stForm]{padding:12px}}
+    </style>""",unsafe_allow_html=True)
+    project=global_project
+    cats=current_cat_config
+    project_rows=[r for r in snap['rows'] if r[1]==project]
+    st.markdown(f'<div class="admin-head"><strong>設定與管理　/　{html.escape(project)}</strong><span>{len(cats)} 個類別　·　{sum(not r[14] for r in project_rows):,} 筆帳目</span></div>',unsafe_allow_html=True)
+    common,category_tab,projects,backups=st.tabs(['常用項目與地點','記帳類別','專案管理','備份與匯入'])
+    PK=L.digest([project,rev])
+    def finish_admin():
+        save_settings(settings)
+        st.rerun()
+    def remove_choice(label,choices,tag,helptext):
+        with st.expander('移除'+label):
+            st.caption(helptext)
+            choice=st.selectbox('要移除的'+label,choices,key=tag+'choice')
+            ok=st.checkbox(f'確認移除「{choice}」',key=tag+str(choice)+'ok')
+            if st.button('確認移除',key=tag+'rm',disabled=not ok): return choice
+    with common:
+        left,right=st.columns([1.35,1],vertical_alignment='center')
+        lookup={c['key']:c for c in cats}
+        ck=left.selectbox('記帳類別',list(lookup),format_func=lambda k:lookup[k]['display'],key='admin-cat'+project)
+        is_income=lookup[ck]['type']=='income'
+        if is_income:
+            right.caption('入帳類別只需設定常用來源。')
+            is_place=False
+        else:
+            is_place=right.radio('管理內容',['支出項目','購買地點'],horizontal=True,key='admin-mode'+project)=='購買地點'
+        label='購買地點' if is_place else ('入帳來源' if is_income else '支出項目')
+        bucket='locations' if is_place else 'items'
+        values=settings[bucket].setdefault(project,{}).setdefault(ck,[])
+        details=settings.setdefault('item_details',{}).setdefault(project,{})
+        tag=L.digest([PK,ck,bucket])
+        priced=not is_place and not is_income
+        def item_form(original,idx):
+            editing=original is not None
+            attrs=details.get(original,{})
+            with st.form('admin-line'+tag+str(idx),clear_on_submit=not editing):
+                cols=st.columns([2.5,1.2,1,1] if priced else [4,1],vertical_alignment='bottom')
+                name=cols[0].text_input(label+'名稱',value=original or '',placeholder='輸入新的'+label).strip()
+                if priced:
+                    price=cols[1].number_input('預設單價',min_value=0.,value=float(attrs.get('price',0)),step=1.)
+                    unit=cols[2].text_input('單位',value=attrs.get('unit','式')).strip()
+                with cols[-1]:
+                    submit=st.form_submit_button('儲存' if editing else '＋ 加入',type='secondary' if editing else 'primary',use_container_width=True)
+                if submit:
+                    if not name or (priced and not unit): st.error('請填寫名稱和必要欄位。'); return
+                    if name!=original and name in values: st.error('這個名稱已在清單中。'); return
+                    if editing:
+                        values[idx]=name
+                        if name!=original:
+                            field='購買地點' if is_place else '項目內容'
+                            mask=(df['專案']==project)&(df['類別']==ck)&(df[field]==original)
+                            df.loc[mask,field]=name
+                            if not is_place and not any(original in lst for lst in settings['items'][project].values()):
+                                details.pop(original,None)
+                    else: values.append(name)
+                    if not is_place:
+                        if priced and (editing or name not in details): details[name]={'price':price,'unit':unit}
+                        else: details.setdefault(name,attrs.copy() or {'price':0,'unit':'次'})
+                    finish_admin()
+        group('新增'+label)
+        item_form(None,-1)
+        group(f'常用{label}　·　{len(values)} 筆')
+        if values:
+            st.caption('改名會同步更新本專案此類別的既有明細。調整預設單價或單位只影響後續輸入。' if priced else '改名會同步更新本專案此類別的既有明細。')
+            query=st.text_input('搜尋'+label,placeholder='輸入關鍵字篩選',key=tag+'search').strip().casefold() if len(values)>6 else ''
+            matches=[(i,v) for i,v in enumerate(values) if query in v.casefold()]
+            if not matches: st.caption('找不到符合的名稱。')
+            for idx,v in matches: item_form(v,idx)
+            removed=remove_choice(label,values,tag,'只移出常用清單，已登錄的帳目會保留。')
+            if removed:
+                values.remove(removed)
+                if not is_place and not any(removed in lst for lst in settings['items'][project].values()): details.pop(removed,None)
+                finish_admin()
+        else: st.caption('尚未設定，請從上方新增。')
+    with category_tab:
+        group('新增記帳類別')
+        with st.form('admin-add-cat'+PK,clear_on_submit=True):
+            a,b,c=st.columns([2.6,1.2,1],vertical_alignment='bottom')
+            cname=a.text_input('類別名稱',placeholder='例如 08. 人事費').strip()
+            ctype=b.selectbox('收支類型',['支出','入帳'])
+            with c: create=st.form_submit_button('＋ 新增',type='primary',use_container_width=True)
+            if create:
+                if not cname or any(cname in (x['key'],x['display']) for x in cats): st.error('請輸入未使用的類別名稱。')
+                else:
+                    cats.append(dict(key=cname,display=cname,type='expense' if ctype=='支出' else 'income'))
+                    for keyname in ['items','locations']: settings[keyname][project].setdefault(cname,[])
+                    finish_admin()
+        group('調整類別名稱')
+        st.caption('名稱會同步顯示於記帳與明細頁，原有收支類型不變。')
+        for i,cat in enumerate(cats):
+            with st.form('admin-cat-edit'+PK+str(i)):
+                a,b,c=st.columns([1.2,3,1],vertical_alignment='bottom')
+                a.write('入帳' if cat['type']=='income' else '支出')
+                title=b.text_input('顯示名稱',value=cat['display']).strip()
+                with c: changed=st.form_submit_button('儲存',use_container_width=True)
+                if changed:
+                    if not title or any(x['display']==title for x in cats if x!=cat): st.error('名稱不可空白或重複。')
+                    else: cat['display']=title;finish_admin()
+        removable=[x['display'] for x in cats if not any(r[2]==x['key'] for r in project_rows)]
+        if removable and len(cats)>1:
+            remove_cat=remove_choice('類別',removable,'cat'+PK,'只能移除沒有帳目及回收紀錄的類別。')
+            if remove_cat:
+                cats.remove(next(x for x in cats if x['display']==remove_cat))
+                finish_admin()
+        else: st.caption('已有帳目、回收紀錄或只剩一個類別時，無法移除。')
+    with projects:
+        c1,c2=st.columns(2)
+        with c1:
+            group('建立專案')
+
+            with st.form(key="form_add_project", clear_on_submit=True):
+                new_proj = st.text_input("新增專案名稱")
+                sub_add_proj = st.form_submit_button("➕ 新增專案")
+                if sub_add_proj:
+                    new_proj = new_proj.strip()
+                    if new_proj and new_proj not in settings["projects"]:
+                        settings["projects"].append(new_proj)
+                        # 關鍵修復：使用 DEFAULT_CAT_CONFIG 初始化，徹底解決原本 iterating dict keys 導致的 TypeError 崩潰
+                        settings["cat_config"][new_proj] = copy.deepcopy(DEFAULT_CAT_CONFIG)
+                        settings["items"][new_proj] = {c["key"]: [] for c in DEFAULT_CAT_CONFIG}
+                        settings["locations"][new_proj] = {c["key"]: [] for c in DEFAULT_CAT_CONFIG}
+                        settings["item_details"][new_proj] = {}
+                        save_settings(settings)
+                        st.session_state.global_project = new_proj
+                        st.success(f"已新增專案：{new_proj}")
+                        time.sleep(0.8)
+                        st.rerun()
+                    elif new_proj in settings["projects"]:
+                        st.warning("此專案名稱已存在！")
+
+        with c2:
+            group('目前專案改名')
+            with st.form(key="form_ren_project"+PK):
+                rename_proj = st.text_input("修改目前專案名稱", value=global_project)
+                sub_ren_proj = st.form_submit_button("✏️ 確認改名")
+                if sub_ren_proj:
+                    rename_proj = rename_proj.strip()
+                    if rename_proj and rename_proj != global_project:
+                        if rename_proj in settings["projects"]:
+                            st.error("目標專案名稱已存在，請換一個名稱！")
+                        else:
+                            settings["projects"] = [rename_proj if p == global_project else p for p in settings["projects"]]
+                            settings["items"][rename_proj] = settings["items"].pop(global_project, {})
+                            settings["locations"][rename_proj] = settings["locations"].pop(global_project, {})
+                            settings["cat_config"][rename_proj] = settings["cat_config"].pop(global_project, copy.deepcopy(DEFAULT_CAT_CONFIG))
+                            if global_project in settings.get("item_details", {}):
+                                settings["item_details"][rename_proj] = settings["item_details"].pop(global_project, {})
+                            save_settings(settings)
+
+                            st.session_state.global_project = rename_proj
+                            st.success(f"專案已改名為：{rename_proj}")
+                            time.sleep(0.8)
+                            st.rerun()
+
+        st.caption('從左側「目前專案」切換要管理的工地。改名會一併更新專案內的帳目。')
+        if len(settings['projects'])>1:
+            with st.expander('複製其他專案的設定'):
+                st.caption('只複製設定，保留本專案的既有選項與帳目。')
+                source=st.selectbox('來源專案',[p for p in settings['projects'] if p!=project],key='source'+PK)
+                copy_cats=st.checkbox('同時加入缺少的記帳類別',value=True,key='include'+PK)
+                if st.button('複製常用項目、單價與地點',key='import'+PK):
+                    if copy_cats:
+                        for x in settings['cat_config'][source]:
+                            if x['key'] not in lookup and not any(c['display']==x['display'] for c in cats): cats.append(copy.deepcopy(x))
+                    for keyname in ['items','locations']:
+                        for c in cats:
+                            key=c['key']
+                            target=settings[keyname][project].setdefault(key,[])
+                            for val in settings[keyname].get(source,{}).get(key,[]):
+                                if val not in target: target.append(val)
+                                if keyname=='items' and val in settings['item_details'].get(source,{}):
+                                    details.setdefault(val,copy.deepcopy(settings['item_details'][source][val]))
+                    finish_admin()
+        with st.container(key='adminDanger'):
+            with st.expander('刪除專案'):
+                if len(settings['projects'])<=1 or project_rows:
+                    st.caption('最後一個專案或仍有帳目、回收紀錄的專案不能刪除。')
+                else:
+                    confirmed=st.checkbox(f'我確認要刪除「{project}」及其設定',key='remove'+PK)
+                    if st.button('確認刪除專案',disabled=not confirmed,key='deleteproject'+PK):
+                        settings["projects"].remove(global_project)
+                        settings["items"].pop(global_project, None)
+                        settings["locations"].pop(global_project, None)
+                        settings["cat_config"].pop(global_project, None)
+                        settings.get("item_details", {}).pop(global_project, None)
+                        save_settings(settings)
+
+                        st.session_state.global_project = settings["projects"][0]
+                        st.session_state.del_proj_confirm = False
+                        st.success("專案已刪除")
+                        time.sleep(0.8)
+
+                        st.rerun()
+    with backups:
+        group('下載備份')
+        st.caption('ZIP 內含有效帳目及專案設定。回收筒與操作歷程請至各自分頁查看。')
+        backup_target = st.selectbox("備份對象", ["所有專案", global_project])
         st.download_button(
             f"📦 下載備份 ({backup_target})",
             create_zip_backup(target_project=backup_target),
             file_name=f"backup_{backup_target}_{datetime.now().strftime('%Y%m%d')}.zip",
             mime="application/zip"
         )
-        uploaded_file=st.file_uploader('安全匯入 ZIP / CSV（僅新增缺少的帳目，既有資料及設定不覆蓋）',type=['csv','zip'])
+
+        st.divider()
+        group('從備份補入帳目')
+        st.caption('上傳後會先預覽，確認才寫入。略過疑似重複的帳目，不覆蓋現有資料或設定。')
+        uploaded_file=st.file_uploader('選擇 ZIP 或 CSV 檔案',type=['csv','zip'])
         if uploaded_file:
             try:
                 raw=uploaded_file.getvalue()
@@ -994,338 +1207,6 @@ with tab_settings:
                         st.rerun()
             except Exception: st.error('匯入格式、專案或分類不符，請檢查備份。')
 
-
-
-    with st.expander("2. 專案管理 (新增/匯入/改名/刪除)", expanded=True):
-        c1, c2 = st.columns(2)
-        with c1:
-            st.subheader("新增與改名")
-            with st.form(key="form_add_project", clear_on_submit=True):
-                new_proj = st.text_input("新增專案名稱")
-                sub_add_proj = st.form_submit_button("➕ 新增專案")
-                if sub_add_proj:
-                    new_proj = new_proj.strip()
-                    if new_proj and new_proj not in settings["projects"]:
-                        settings["projects"].append(new_proj)
-                        # 關鍵修復：使用 DEFAULT_CAT_CONFIG 初始化，徹底解決原本 iterating dict keys 導致的 TypeError 崩潰
-                        settings["cat_config"][new_proj] = copy.deepcopy(DEFAULT_CAT_CONFIG)
-                        settings["items"][new_proj] = {c["key"]: [] for c in DEFAULT_CAT_CONFIG}
-                        settings["locations"][new_proj] = {c["key"]: [] for c in DEFAULT_CAT_CONFIG}
-                        settings["item_details"][new_proj] = {}
-                        save_settings(settings)
-                        st.session_state.global_project = new_proj
-                        st.success(f"已新增專案：{new_proj}")
-                        time.sleep(0.8)
-                        st.rerun()
-                    elif new_proj in settings["projects"]:
-                        st.warning("此專案名稱已存在！")
-            st.divider()
-            with st.form(key="form_ren_project"):
-                rename_proj = st.text_input("修改目前專案名稱", value=global_project)
-                sub_ren_proj = st.form_submit_button("✏️ 確認改名")
-                if sub_ren_proj:
-                    rename_proj = rename_proj.strip()
-                    if rename_proj and rename_proj != global_project:
-                        if rename_proj in settings["projects"]:
-                            st.error("目標專案名稱已存在，請換一個名稱！")
-                        else:
-                            settings["projects"] = [rename_proj if p == global_project else p for p in settings["projects"]]
-                            settings["items"][rename_proj] = settings["items"].pop(global_project, {})
-                            settings["locations"][rename_proj] = settings["locations"].pop(global_project, {})
-                            settings["cat_config"][rename_proj] = settings["cat_config"].pop(global_project, copy.deepcopy(DEFAULT_CAT_CONFIG))
-                            if global_project in settings.get("item_details", {}):
-                                settings["item_details"][rename_proj] = settings["item_details"].pop(global_project, {})
-                            save_settings(settings)
-
-                            st.session_state.global_project = rename_proj
-                            st.success(f"專案已改名為：{rename_proj}")
-                            time.sleep(0.8)
-                            st.rerun()
-        with c2:
-            st.subheader("匯入與刪除")
-            other_projects = [p for p in settings["projects"] if p != global_project]
-            if other_projects:
-                source_proj = st.selectbox("📥 從其他專案匯入設定", other_projects)
-                if "import_confirm" not in st.session_state: st.session_state.import_confirm = False
-                if not st.session_state.import_confirm:
-                    if st.button("匯入設定"): st.session_state.import_confirm = True; st.rerun()
-                else:
-                    st.warning(f"確定要從 {source_proj} 匯入選單項目(含預設單價)到 {global_project} 嗎？")
-                    iy, in_ = st.columns(2)
-                    with iy:
-                        if st.button("✔️ 確認匯入"):
-                            source_items = settings["items"].get(source_proj, {})
-                            target_items = settings["items"].setdefault(global_project, {})
-                            source_locs = settings["locations"].get(source_proj, {})
-                            target_locs = settings["locations"].setdefault(global_project, {})
-                            source_details = settings.get("item_details", {}).get(source_proj, {})
-                            target_details = settings.setdefault("item_details", {}).setdefault(global_project, {})
-                            
-                            for cat, items in source_items.items():
-                                if cat not in target_items: target_items[cat] = []
-                                for item in items:
-                                    if item not in target_items[cat]: target_items[cat].append(item)
-                            for cat, locs in source_locs.items():
-                                if cat not in target_locs: target_locs[cat] = []
-                                for loc in locs:
-                                    if loc not in target_locs[cat]: target_locs[cat].append(loc)
-                            for item_k, det_v in source_details.items():
-                                if item_k not in target_details:
-                                    target_details[item_k] = copy.deepcopy(det_v)
-                            save_settings(settings)
-                            st.success("匯入完成！")
-                            st.session_state.import_confirm = False
-                            time.sleep(0.8)
-                            st.rerun()
-                    with in_:
-                        if st.button("❌ 取消匯入"): st.session_state.import_confirm = False; st.rerun()
-            st.divider()
-            st.info(f"正在管理專案：{global_project}")
-            if "del_proj_confirm" not in st.session_state: st.session_state.del_proj_confirm = False
-            if not st.session_state.del_proj_confirm:
-                if st.button("🗑️ 刪除此專案"):
-                    if len(settings["projects"]) <= 1: st.error("這是最後一個專案，無法刪除！")
-                    else: st.session_state.del_proj_confirm = True; st.rerun()
-            else:
-                st.warning(f"⚠️ 確定要刪除「{global_project}」及其收支紀錄嗎？仍有帳目時會阻止刪除。")
-                col_y, col_n = st.columns(2)
-                with col_y:
-                    if st.button("✔️ 是，刪除"):
-                        settings["projects"].remove(global_project)
-                        settings["items"].pop(global_project, None)
-                        settings["locations"].pop(global_project, None)
-                        settings["cat_config"].pop(global_project, None)
-                        settings.get("item_details", {}).pop(global_project, None)
-                        save_settings(settings)
-
-                        st.session_state.global_project = settings["projects"][0]
-                        st.session_state.del_proj_confirm = False
-                        st.success("專案已刪除")
-                        time.sleep(0.8)
-                        st.rerun()
-                with col_n:
-                    if st.button("❌ 否，取消"): st.session_state.del_proj_confirm = False; st.rerun()
-
-    st.divider()
-    st.markdown("### 二、大項管理")
-    with st.expander("0. 匯入其他專案選單 (合併大項、細項與地點)", expanded=True):
-        st.info("此功能可將其他專案的大項結構、細項選單、預設單價與地點複製到目前專案。")
-        other_projects = [p for p in settings["projects"] if p != global_project]
-        if other_projects:
-            source_proj = st.selectbox("📥 選擇來源專案", other_projects, key="menu_imp_src")
-            if "menu_import_confirm" not in st.session_state: st.session_state.menu_import_confirm = False
-            if not st.session_state.menu_import_confirm:
-                if st.button("匯入選單"): st.session_state.menu_import_confirm = True; st.rerun()
-            else:
-                st.warning(f"⚠️ 確定要從【{source_proj}】複製選單到【{global_project}】嗎？這將合併現有項目。")
-                iy, in_ = st.columns(2)
-                with iy:
-                    if st.button("✔️ 確認匯入", key="btn_confirm_menu_imp"):
-                        settings["cat_config"][global_project] = copy.deepcopy(settings["cat_config"][source_proj])
-                        source_items = settings["items"].get(source_proj, {})
-                        target_items = settings["items"].setdefault(global_project, {})
-                        source_locs = settings["locations"].get(source_proj, {})
-                        target_locs = settings["locations"].setdefault(global_project, {})
-                        source_details = settings.get("item_details", {}).get(source_proj, {})
-                        target_details = settings.setdefault("item_details", {}).setdefault(global_project, {})
-                        
-                        for cat, items in source_items.items():
-                            if cat not in target_items: target_items[cat] = []
-                            for item in items:
-                                if item not in target_items[cat]: target_items[cat].append(item)
-                        for cat, locs in source_locs.items():
-                            if cat not in target_locs: target_locs[cat] = []
-                            for loc in locs:
-                                if loc not in target_locs[cat]: target_locs[cat].append(loc)
-                        for item_k, det_v in source_details.items():
-                            if item_k not in target_details:
-                                target_details[item_k] = copy.deepcopy(det_v)
-                        save_settings(settings)
-                        st.success("選單匯入成功！")
-                        st.session_state.menu_import_confirm = False
-                        time.sleep(0.8)
-                        st.rerun()
-                with in_:
-                    if st.button("❌ 取消", key="btn_cancel_menu_imp"): st.session_state.menu_import_confirm = False; st.rerun()
-        else:
-            st.warning("目前只有一個專案，無法執行匯入。")
-
-    with st.expander("1. 增加紀錄項目 (大項)", expanded=False):
-        st.subheader("➕ 新增管理項目")
-        with st.form(key="form_add_cat", clear_on_submit=True):
-            nc1, nc2, nc3 = st.columns([2, 1, 1])
-            with nc1: new_cat_name = st.text_input("區塊名稱 (例：08. 人事費)")
-            with nc2: new_cat_type = st.selectbox("類型", ["expense", "income"], format_func=lambda x: "支出" if x=="expense" else "收入")
-            with nc3: 
-                st.write("")
-                sub_add_cat = st.form_submit_button("新增")
-                if sub_add_cat:
-                    new_cat_name = new_cat_name.strip()
-                    if new_cat_name:
-                        new_key = new_cat_name
-                        if any(c['key'] == new_key for c in current_cat_config):
-                            st.error("名稱重複！")
-                        else:
-                            current_cat_config.append({"key": new_key, "display": new_cat_name, "type": new_cat_type})
-                            settings["cat_config"][global_project] = current_cat_config
-                            if new_key not in settings["items"][global_project]:
-                                settings["items"][global_project][new_key] = []
-                            if new_key not in settings["locations"][global_project]:
-                                settings["locations"][global_project][new_key] = []
-                            save_settings(settings)
-                            st.success("已新增")
-                            time.sleep(0.5)
-                            st.rerun()
-
-    with st.expander("2. 記錄項目管理 (修改標題/刪除)", expanded=False):
-        st.info(f"此處修改將套用於目前專案【{global_project}】。")
-        for idx, cat in enumerate(current_cat_config):
-            c_label, c_input, c_btn, c_del = st.columns([2, 3, 1, 1])
-            with c_label: st.text(f"原標題: {cat['display']}")
-            with c_input: new_display = st.text_input(f"新名稱 {idx}", value=cat["display"], label_visibility="collapsed", key=f"cat_ren_{idx}")
-            with c_btn:
-                if new_display != cat["display"]:
-                    if st.button("更新", key=f"btn_upd_cat_{idx}"):
-                        current_cat_config[idx]["display"] = new_display
-                        settings["cat_config"][global_project] = current_cat_config
-                        save_settings(settings)
-                        st.success("標題已更新")
-                        time.sleep(0.5)
-                        st.rerun()
-            with c_del:
-                del_cat_key = f"del_cat_{idx}_confirm"
-                if del_cat_key not in st.session_state: st.session_state[del_cat_key] = False
-                if not st.session_state[del_cat_key]:
-                    if st.button("刪除", key=f"btn_del_cat_{idx}"): st.session_state[del_cat_key] = True; st.rerun()
-                else:
-                    if st.button("✔️", key=f"yes_cat_{idx}"):
-                        if len(current_cat_config)<=1: st.error("請至少保留一個分類"); st.stop()
-                        current_cat_config.pop(idx)
-                        settings["cat_config"][global_project] = current_cat_config
-                        save_settings(settings)
-                        st.session_state[del_cat_key] = False
-                        st.rerun()
-                    if st.button("❌", key=f"no_cat_{idx}"): st.session_state[del_cat_key] = False; st.rerun()
-
-    with st.expander("3. 細項選單管理 (設定常用細項、預設單價、單位與地點)", expanded=True):
-        target_cat = st.selectbox("選擇要管理的大項", [c["display"] for c in current_cat_config])
-        cat_key = next(c["key"] for c in current_cat_config if c["display"] == target_cat)
-        cat_type = next(c["type"] for c in current_cat_config if c["display"] == target_cat)
-        
-        if global_project not in settings["items"]: settings["items"][global_project] = {c["key"]: [] for c in current_cat_config}
-        if cat_key not in settings["items"][global_project]: settings["items"][global_project][cat_key] = []
-        if global_project not in settings["locations"]: settings["locations"][global_project] = {c["key"]: [] for c in current_cat_config}
-        if cat_key not in settings["locations"][global_project]: settings["locations"][global_project][cat_key] = []
-        if global_project not in settings.get("item_details", {}): settings.setdefault("item_details", {})[global_project] = {}
-
-        if cat_type == "income":
-            manage_mode_display = "💰 入帳項目 (Items)"; list_type = "item"
-            current_list = settings["items"][global_project][cat_key]
-            placeholder_txt = "輸入入帳來源 (如: 零用金撥款)"; st.markdown(f"**管理【{target_cat}】的入帳來源**")
-        else:
-            mode_sel = st.radio("選擇要管理的清單", ["📦 購買內容 (Items)", "📍 購買地點 (Locations)"], horizontal=True)
-            if "內容" in mode_sel:
-                manage_mode_display = mode_sel; list_type = "item"
-                current_list = settings["items"][global_project][cat_key]; placeholder_txt = "輸入細項名稱 (如: 水泥、砂石)"
-            else:
-                manage_mode_display = mode_sel; list_type = "location"
-                current_list = settings["locations"][global_project][cat_key]; placeholder_txt = "輸入地點名稱 (如: 五金行、加油站)"
-            st.markdown(f"在【{target_cat}】中新增 **{manage_mode_display.split()[1]}**")
-        
-        with st.form(key=f"form_add_item_{list_type}", clear_on_submit=True):
-            c_add1, c_add2 = st.columns([4, 1])
-            with c_add1: new_item = st.text_input(placeholder_txt, key=f"new_{list_type}_input", label_visibility="collapsed")
-            with c_add2:
-                sub_add_item = st.form_submit_button("➕ 加入")
-                if sub_add_item:
-                    new_item = new_item.strip()
-                    if new_item and new_item not in current_list:
-                        if list_type == "item":
-                            settings["items"][global_project][cat_key].append(new_item)
-                            settings["item_details"][global_project][new_item] = {"price": 0, "unit": "式"}
-                        else:
-                            settings["locations"][global_project][cat_key].append(new_item)
-                        save_settings(settings)
-                        st.success("已加入")
-                        st.rerun()
-        
-        if current_list:
-            st.markdown(f"#### 管理現有 {manage_mode_display.split()[1]}")
-            
-            if list_type == "item":
-                h1, h2, h3, h4, h5 = st.columns([2, 1.5, 1, 0.5, 0.5])
-                h1.markdown("**項目名稱**"); h2.markdown("**預設單價**"); h3.markdown("**單位**")
-                
-                for i, it in enumerate(current_list):
-                    ic1, ic2, ic3, ic4, ic5 = st.columns([2, 1.5, 1, 0.5, 0.5])
-                    curr_detail = settings["item_details"][global_project].get(it, {"price": 0, "unit": "式"})
-                    
-                    with ic1: rn = st.text_input("N", it, key=f"item_rn_{cat_key}_{i}", label_visibility="collapsed")
-                    with ic2: rp = st.number_input("P", value=float(curr_detail.get("price", 0)), step=1.0, key=f"item_rp_{cat_key}_{i}", label_visibility="collapsed")
-                    with ic3: ru = st.text_input("U", value=curr_detail.get("unit", "式"), key=f"item_ru_{cat_key}_{i}", label_visibility="collapsed")
-                    
-                    with ic4:
-                        if st.button("💾", key=f"item_sv_{cat_key}_{i}"):
-                            rn = rn.strip()
-                            if rn != it:
-                                settings["items"][global_project][cat_key][i] = rn
-                                if not df.empty:
-                                    mask = (df['專案'] == global_project) & (df['類別'] == cat_key) & (df['項目內容'] == it)
-                                    df.loc[mask, '項目內容'] = rn
-                                settings["item_details"][global_project].pop(it, None)
-                            settings["item_details"][global_project][rn] = {"price": rp, "unit": ru}
-                            save_settings(settings)
-                            st.toast("已更新")
-                            time.sleep(0.5)
-                            st.rerun()
-                    with ic5:
-                        del_sub_key = f"del_item_confirm_{cat_key}_{i}_{list_type}"
-                        if del_sub_key not in st.session_state: st.session_state[del_sub_key] = False
-                        if not st.session_state[del_sub_key]:
-                            if st.button("🗑️", key=f"item_rm_{cat_key}_{i}"): st.session_state[del_sub_key] = True; st.rerun()
-                        else:
-                            if st.button("✔️", key=f"item_yes_{cat_key}_{i}"):
-                                settings["items"][global_project][cat_key].remove(it)
-                                settings["item_details"][global_project].pop(it, None)
-                                save_settings(settings)
-                                st.session_state[del_sub_key] = False
-                                st.rerun()
-                            if st.button("❌", key=f"item_no_{cat_key}_{i}"): st.session_state[del_sub_key] = False; st.rerun()
-            else:
-                h1, h2, h3, h4 = st.columns([2, 3, 1, 1])
-                h1.markdown("**原名稱**"); h2.markdown("**改名**"); h3.markdown("**存**"); h4.markdown("**刪**")
-                for i, item in enumerate(current_list):
-                    ic1, ic2, ic3, ic4 = st.columns([2, 3, 1, 1])
-                    with ic1: st.text(item)
-                    with ic2: ren_item = st.text_input("改名", value=item, key=f"ren_{cat_key}_{list_type}_{i}", label_visibility="collapsed")
-                    with ic3:
-                        if ren_item.strip() != item:
-                            if st.button("💾", key=f"save_{cat_key}_{list_type}_{i}"):
-                                ren_item = ren_item.strip()
-                                settings["locations"][global_project][cat_key][i] = ren_item
-                                if not df.empty:
-                                    mask = (df['專案'] == global_project) & (df['類別'] == cat_key) & (df['購買地點'] == item)
-                                    df.loc[mask, '購買地點'] = ren_item
-                                save_settings(settings)
-                                st.toast("名稱已更新")
-                                time.sleep(0.5)
-                                st.rerun()
-                        else:
-                            st.button("💾", key=f"save_{cat_key}_{list_type}_{i}", disabled=True)
-                    with ic4:
-                        del_sub_key = f"del_{cat_key}_{list_type}_{i}_confirm"
-                        if del_sub_key not in st.session_state: st.session_state[del_sub_key] = False
-                        if not st.session_state[del_sub_key]:
-                            if st.button("🗑️", key=f"del_{cat_key}_{list_type}_{i}"): st.session_state[del_sub_key] = True; st.rerun()
-                        else:
-                            if st.button("✔️", key=f"yes_{cat_key}_{list_type}_{i}"):
-                                settings["locations"][global_project][cat_key].remove(item)
-                                save_settings(settings)
-                                st.session_state[del_sub_key] = False
-                                st.rerun()
-                            if st.button("❌", key=f"no_{cat_key}_{list_type}_{i}"): st.session_state[del_sub_key] = False; st.rerun()
-        else:
-            st.info(f"此類別目前沒有設定常用{manage_mode_display.split()[1]}。")
 with protect:
     st.subheader('帳本保護')
     st.caption('每次異動會保留操作前快照。回收紀錄至少保留 90 天，不自動永久刪除。')
